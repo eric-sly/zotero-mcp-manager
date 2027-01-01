@@ -1,5 +1,47 @@
 declare let ztoolkit: ZToolkit;
 
+function logFormatterFailure(
+  redactNativeErrors: boolean,
+  label: string,
+  error: unknown,
+  redactedLabel = label,
+) {
+  if (redactNativeErrors) {
+    ztoolkit.log(
+      "[ItemFormatter] " + redactedLabel + " (native detail read failed)",
+      "error",
+    );
+    return;
+  }
+  ztoolkit.log("[ItemFormatter] " + label + ": " + error, "error");
+}
+
+// itemType is a Zotero object property. getField("itemType") can return "".
+function resolveItemType(item: Zotero.Item): {
+  itemType: string;
+  itemTypeReason?: string;
+} {
+  let reason = "missing_item_type";
+  try {
+    const id = item.itemTypeID;
+    if (Number.isInteger(id) && id > 0) {
+      const name = Zotero.ItemTypes.getName(id);
+      if (name) return { itemType: name };
+      reason = "unrecognized_item_type_id";
+    }
+  } catch {
+    reason = "item_type_lookup_failed";
+  }
+
+  try {
+    const name = item.itemType;
+    if (typeof name === "string" && name.trim()) return { itemType: name };
+  } catch {
+    reason = "item_type_lookup_failed";
+  }
+  return { itemType: "unknown", itemTypeReason: reason };
+}
+
 /**
  * Formats a single Zotero item into a brief JSON object for search results.
  * @param item The Zotero.Item object to format.
@@ -8,6 +50,7 @@ declare let ztoolkit: ZToolkit;
 export function formatItemBrief(item: Zotero.Item): Record<string, any> {
   return {
     key: item.key,
+    ...resolveItemType(item),
     title: item.getField("title") || "No Title",
     creators: item
       .getCreators()
@@ -26,7 +69,9 @@ export function formatItemBrief(item: Zotero.Item): Record<string, any> {
 export async function formatItem(
   item: Zotero.Item,
   fields?: string[],
+  options?: { redactNativeErrors?: boolean },
 ): Promise<Record<string, any>> {
+  const redactNativeErrors = options?.redactNativeErrors === true;
   let fieldsToExport: string[];
 
   if (fields) {
@@ -51,19 +96,23 @@ export async function formatItem(
   }
   const formattedItem: Record<string, any> = {
     key: item.key,
-    itemType: item.itemType,
+    ...resolveItemType(item),
     zoteroUrl: `zotero://select/library/items/${item.key}`,
   };
 
   // 安全的字符串获取函数 - 与其他模块保持一致
   function safeGetString(value: any): string {
-    if (value === null || value === undefined) return '';
+    if (value === null || value === undefined || value === false) return '';
     return String(value);
   }
 
   for (const field of fieldsToExport) {
     try {
       switch (field) {
+        case "itemType":
+        case "itemTypeReason":
+          // Already resolved above, including for custom field selections.
+          break;
         case "attachments":
           try {
             const attachmentIds = item.getAttachments(false);
@@ -89,47 +138,47 @@ export async function formatItem(
                   attachmentData.title = safeGetString(attachment.getField("title"));
                 } catch (e) {
                   attachmentData.title = "";
-                  ztoolkit.log(`[ItemFormatter] Error getting attachment title: ${e}`, "error");
+                  logFormatterFailure(redactNativeErrors, "Error getting attachment title", e);
                 }
                 
                 try {
                   attachmentData.path = safeGetString(attachment.getFilePath());
                 } catch (e) {
                   attachmentData.path = "";
-                  ztoolkit.log(`[ItemFormatter] Error getting attachment path: ${e}`, "error");
+                  logFormatterFailure(redactNativeErrors, "Error getting attachment path", e);
                 }
                 
                 try {
                   attachmentData.contentType = safeGetString(attachment.attachmentContentType);
                 } catch (e) {
                   attachmentData.contentType = "";
-                  ztoolkit.log(`[ItemFormatter] Error getting attachment contentType: ${e}`, "error");
+                  logFormatterFailure(redactNativeErrors, "Error getting attachment contentType", e);
                 }
                 
                 try {
                   attachmentData.filename = safeGetString(attachment.attachmentFilename);
                 } catch (e) {
                   attachmentData.filename = "";
-                  ztoolkit.log(`[ItemFormatter] Error getting attachment filename: ${e}`, "error");
+                  logFormatterFailure(redactNativeErrors, "Error getting attachment filename", e);
                 }
                 
                 try {
                   attachmentData.url = safeGetString(attachment.getField("url"));
                 } catch (e) {
                   attachmentData.url = "";
-                  ztoolkit.log(`[ItemFormatter] Error getting attachment url: ${e}`, "error");
+                  logFormatterFailure(redactNativeErrors, "Error getting attachment url", e);
                 }
                 
                 try {
-                  attachmentData.hasFulltext = hasExtractableText(attachment);
+                  attachmentData.hasFulltext = hasExtractableText(attachment, redactNativeErrors);
                 } catch (e) {
-                  ztoolkit.log(`[ItemFormatter] Error checking extractable text: ${e}`, "error");
+                  logFormatterFailure(redactNativeErrors, "Error checking extractable text", e);
                 }
                 
                 try {
-                  attachmentData.size = await getAttachmentSize(attachment);
+                  attachmentData.size = await getAttachmentSize(attachment, redactNativeErrors);
                 } catch (e) {
-                  ztoolkit.log(`[ItemFormatter] Error getting attachment size: ${e}`, "error");
+                  logFormatterFailure(redactNativeErrors, "Error getting attachment size", e);
                 }
                 
                 // 只添加有效的附件
@@ -138,10 +187,7 @@ export async function formatItem(
                 }
                 
               } catch (e) {
-                ztoolkit.log(
-                  `[ItemFormatter] Error processing attachment: ${e}`,
-                  "error",
-                );
+                logFormatterFailure(redactNativeErrors, "Error processing attachment", e);
                 // 继续处理下一个附件，不要因为一个附件的错误影响整个流程
                 continue;
               }
@@ -149,10 +195,7 @@ export async function formatItem(
             
             formattedItem[field] = processedAttachments;
           } catch (e) {
-            ztoolkit.log(
-              `[ItemFormatter] Error getting attachments: ${e}`,
-              "error",
-            );
+            logFormatterFailure(redactNativeErrors, "Error getting attachments", e);
             formattedItem[field] = [];
           }
           break;
@@ -166,10 +209,7 @@ export async function formatItem(
               ) || "unknown",
             }));
           } catch (e) {
-            ztoolkit.log(
-              `[ItemFormatter] Error getting creators: ${e}`,
-              "error",
-            );
+            logFormatterFailure(redactNativeErrors, "Error getting creators", e);
             formattedItem[field] = [];
           }
           break;
@@ -179,7 +219,7 @@ export async function formatItem(
               .getTags()
               .map((tag) => safeGetString(tag.tag));
           } catch (e) {
-            ztoolkit.log(`[ItemFormatter] Error getting tags: ${e}`, "error");
+            logFormatterFailure(redactNativeErrors, "Error getting tags", e);
             formattedItem[field] = [];
           }
           break;
@@ -192,16 +232,29 @@ export async function formatItem(
                   const note = Zotero.Items.get(noteId);
                   return note ? safeGetString(note.getNote()) : "";
                 } catch (e) {
-                  ztoolkit.log(
-                    `[ItemFormatter] Error getting note ${noteId}: ${e}`,
-                    "error",
+                  logFormatterFailure(
+                    redactNativeErrors,
+                    "Error getting note " + noteId,
+                    e,
+                    "Error getting note",
                   );
                   return "";
                 }
               })
               .filter((note) => note);
           } catch (e) {
-            ztoolkit.log(`[ItemFormatter] Error getting notes: ${e}`, "error");
+            logFormatterFailure(redactNativeErrors, "Error getting notes", e);
+            formattedItem[field] = [];
+          }
+          break;
+        case "collections":
+          try {
+            formattedItem[field] =
+              typeof item.getCollections === "function"
+                ? item.getCollections()
+                : [];
+          } catch (e) {
+            logFormatterFailure(redactNativeErrors, "Error getting collections", e);
             formattedItem[field] = [];
           }
           break;
@@ -209,7 +262,7 @@ export async function formatItem(
           try {
             formattedItem[field] = safeGetString(item.getField("date"));
           } catch (e) {
-            ztoolkit.log(`[ItemFormatter] Error getting date: ${e}`, "error");
+            logFormatterFailure(redactNativeErrors, "Error getting date", e);
             formattedItem[field] = "";
           }
           break;
@@ -224,10 +277,7 @@ export async function formatItem(
           break;
       }
     } catch (e) {
-      ztoolkit.log(
-        `[ItemFormatter] Error processing field ${field}: ${e}`,
-        "error",
-      );
+      logFormatterFailure(redactNativeErrors, "Error processing field " + field, e);
       formattedItem[field] = null;
     }
   }
@@ -238,7 +288,7 @@ export async function formatItem(
 /**
  * Check if an attachment has extractable text content
  */
-function hasExtractableText(attachment: Zotero.Item): boolean {
+function hasExtractableText(attachment: Zotero.Item, redactNativeErrors = false): boolean {
   try {
     if (!attachment.isAttachment()) return false;
     
@@ -258,7 +308,7 @@ function hasExtractableText(attachment: Zotero.Item): boolean {
     
     return false;
   } catch (error) {
-    ztoolkit.log(`[ItemFormatter] Error checking extractable text: ${error}`, "error");
+    logFormatterFailure(redactNativeErrors, "Error checking extractable text", error);
     return false;
   }
 }
@@ -266,20 +316,29 @@ function hasExtractableText(attachment: Zotero.Item): boolean {
 /**
  * Get attachment file size
  */
-async function getAttachmentSize(attachment: Zotero.Item): Promise<number> {
+async function getAttachmentSize(attachment: Zotero.Item, redactNativeErrors = false): Promise<number> {
   try {
     if (!attachment.isAttachment()) return 0;
     
     const path = attachment.getFilePath();
     if (!path) return 0;
     
-    // Try to get file size using OS.File
+    // Prefer IOUtils.stat (Zotero 7+/10), then legacy OS.File.stat, then nsIFile
+    if (typeof IOUtils !== "undefined" && IOUtils.stat) {
+      try {
+        const stat = await IOUtils.stat(path);
+        return (stat as any).size || 0;
+      } catch (e) {
+        logFormatterFailure(redactNativeErrors, "IOUtils.stat failed", e);
+      }
+    }
+
     if (typeof OS !== "undefined" && OS.File && OS.File.stat) {
       try {
         const stat = await OS.File.stat(path);
         return (stat as any).size || 0;
       } catch (e) {
-        ztoolkit.log(`[ItemFormatter] OS.File.stat failed: ${e}`, "error");
+        logFormatterFailure(redactNativeErrors, "OS.File.stat failed", e);
       }
     }
     
@@ -292,12 +351,12 @@ async function getAttachmentSize(attachment: Zotero.Item): Promise<number> {
         return file.fileSize || 0;
       }
     } catch (e) {
-      ztoolkit.log(`[ItemFormatter] nsIFile method failed: ${e}`, "error");
+      logFormatterFailure(redactNativeErrors, "nsIFile method failed", e);
     }
     
     return 0;
   } catch (error) {
-    ztoolkit.log(`[ItemFormatter] Error getting attachment size: ${error}`, "error");
+    logFormatterFailure(redactNativeErrors, "Error getting attachment size", error);
     return 0;
   }
 }

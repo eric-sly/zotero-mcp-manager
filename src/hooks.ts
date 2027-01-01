@@ -5,6 +5,7 @@ import { getString, initLocale } from "./utils/locale";
 import { registerPrefsScripts } from "./modules/preferenceScript";
 import { createZToolkit } from "./utils/ztoolkit";
 import { MCPSettingsService } from "./modules/mcpSettingsService";
+import { shutdownBatchTasks } from "./modules/batchTaskEngine";
 
 // Track all setTimeout calls for cleanup on shutdown
 const pendingTimeouts: Set<ReturnType<typeof setTimeout>> = new Set();
@@ -159,6 +160,15 @@ function onShutdown(): void {
 
   // Set shutdown flag to prevent new async operations
   isShuttingDown = true;
+
+  // Stop the batch pump and mark running batch tasks interrupted before
+  // Zotero tears down its database/cache. In-flight targets are recovered by
+  // read-back on the next start instead of being misread during shutdown.
+  try {
+    shutdownBatchTasks();
+  } catch {
+    // Never block plugin shutdown.
+  }
 
   // Clear all pending timeouts immediately
   ztoolkit.log("[MCP Plugin] [SHUTDOWN 1/2] Clearing pending timeouts...");

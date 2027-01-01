@@ -15,6 +15,112 @@ export interface FormattingOptions {
   indentSize?: number;
 }
 
+export interface SafeSliceResult {
+  content: string;
+  offset: number;
+  end: number;
+  length: number;
+  totalLength: number;
+  lengthUnit: "utf16";
+  truncated: boolean;
+  hasMore: boolean;
+  nextOffset?: number;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * Slice a string by UTF-16 code-unit offset without splitting surrogate pairs.
+ * Guarantees that concatenating successive slices using `nextOffset` reproduces
+ * the original string verbatim with no lost or duplicated surrogate halves.
+ */
+export function safeSliceByOffset(
+  text: string,
+  offset: number = 0,
+  maxLength: number = -1,
+): SafeSliceResult {
+  const totalLength = text.length;
+  let start = Number.isFinite(offset)
+    ? Math.max(0, Math.min(Math.floor(offset), totalLength))
+    : 0;
+  if (
+    start > 0 &&
+    start < totalLength &&
+    isLowSurrogate(text.charCodeAt(start)) &&
+    isHighSurrogate(text.charCodeAt(start - 1))
+  ) {
+    start -= 1;
+  }
+
+  let end: number;
+  if (!Number.isFinite(maxLength) || maxLength <= 0) {
+    end = totalLength;
+  } else {
+    const cap = Math.max(1, Math.floor(maxLength));
+    end = Math.min(totalLength, start + cap);
+    if (
+      end < totalLength &&
+      end > start &&
+      isHighSurrogate(text.charCodeAt(end - 1)) &&
+      isLowSurrogate(text.charCodeAt(end))
+    ) {
+      if (end - 1 > start) {
+        end -= 1;
+      } else {
+        end += 1;
+      }
+    }
+  }
+
+  const content = text.slice(start, end);
+  const hasMore = end < totalLength;
+  return {
+    content,
+    offset: start,
+    end,
+    length: content.length,
+    totalLength,
+    lengthUnit: "utf16",
+    truncated: start > 0 || end < totalLength,
+    hasMore,
+    ...(hasMore ? { nextOffset: end } : {}),
+  };
+}
+
+/**
+ * Truncate text at a sentence or word boundary without splitting surrogate pairs.
+ */
+export function safeTruncate(
+  text: string,
+  maxLength: number,
+  minBoundaryRatio: number = 0.6,
+): string {
+  if (!text || maxLength <= 0 || text.length <= maxLength) return text;
+
+  const slice = safeSliceByOffset(text, 0, maxLength).content;
+  const lastSentence = Math.max(
+    slice.lastIndexOf("。"),
+    slice.lastIndexOf("！"),
+    slice.lastIndexOf("？"),
+    slice.lastIndexOf("."),
+    slice.lastIndexOf("!"),
+    slice.lastIndexOf("?"),
+    slice.lastIndexOf("\n"),
+  );
+
+  if (lastSentence > maxLength * minBoundaryRatio) {
+    return slice.substring(0, lastSentence + 1) + "...";
+  }
+
+  return slice + "...";
+}
+
 export class TextFormatter {
   private static readonly DEFAULT_OPTIONS: FormattingOptions = {
     preserveParagraphs: true,
@@ -37,15 +143,10 @@ export class TextFormatter {
     const opts = { ...this.DEFAULT_OPTIONS, ...options };
     
     try {
-      let text = html;
-
       // Strip non-content blocks first: webpage snapshots embed megabytes of
       // JS/CSS/JSON whose text content would otherwise survive stripTags()
       // and dominate both parsing cost and output size.
-      text = text.replace(/<script\b[\s\S]*?<\/script\s*>/gi, ' ');
-      text = text.replace(/<style\b[\s\S]*?<\/style\s*>/gi, ' ');
-      text = text.replace(/<noscript\b[\s\S]*?<\/noscript\s*>/gi, ' ');
-      text = text.replace(/<!--[\s\S]*?-->/g, ' ');
+      let text = this.stripNonContentBlocks(html);
 
       if (opts.convertToMarkdown) {
         text = this.htmlToMarkdown(text, opts);
@@ -66,6 +167,20 @@ export class TextFormatter {
       // Fallback to simple tag removal
       return html.replace(/<[^>]*>/g, '').trim();
     }
+  }
+
+  /**
+   * Strip script/style/noscript/comment bodies from HTML.
+   * Exposed so callers that format very large documents in bounded chunks can
+   * remove non-content blocks once, before choosing chunk boundaries.
+   */
+  static stripNonContentBlocks(html: string): string {
+    if (!html || typeof html !== 'string') return '';
+    return html
+      .replace(/<script\b[\s\S]*?<\/script\s*>/gi, ' ')
+      .replace(/<style\b[\s\S]*?<\/style\s*>/gi, ' ')
+      .replace(/<noscript\b[\s\S]*?<\/noscript\s*>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ');
   }
 
   /**
@@ -214,9 +329,9 @@ export class TextFormatter {
       .replace(/^[ \t]+(?=[^ \t>•\d])/gm, '') // Remove leading spaces except for lists/quotes
       .replace(/[ \t]{3,}/g, '  ') // Normalize multiple spaces to max 2
       
-      // Clean up around punctuation
-      .replace(/\s+([,.!?;:])/g, '$1')
-      .replace(/([,.!?;:])\s{2,}/g, '$1 ')
+      // Clean up around punctuation without collapsing paragraph newlines
+      .replace(/[ \t]+([,.!?;:])/g, '$1')
+      .replace(/([,.!?;:])[ \t]{2,}/g, '$1 ')
       
       .trim();
   }

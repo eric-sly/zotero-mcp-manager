@@ -1,4 +1,5 @@
-import { StreamableMCPServer } from "./streamableMCPServer";
+import { readHttpRequest } from "./requestReader";
+import { StreamableMCPServer, getReadOnlyToolDefinitions } from "./streamableMCPServer";
 import { serverPreferences } from "./serverPreferences";
 import { testMCPIntegration } from "./mcpTest";
 
@@ -26,53 +27,6 @@ function getByteLength(str: string): number {
     }
     return bytes;
   }
-}
-
-/**
- * Slice string by UTF-8 byte length without splitting multibyte characters.
- */
-function sliceByUtf8Bytes(str: string, maxBytes: number): string {
-  if (maxBytes <= 0 || !str) {
-    return "";
-  }
-
-  let bytes = 0;
-  let end = 0;
-
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    let charBytes = 0;
-
-    if (code < 0x80) {
-      charBytes = 1;
-    } else if (code < 0x800) {
-      charBytes = 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
-      const next = str.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        charBytes = 4;
-      } else {
-        charBytes = 3;
-      }
-    } else {
-      charBytes = 3;
-    }
-
-    if (bytes + charBytes > maxBytes) {
-      break;
-    }
-
-    bytes += charBytes;
-    end = i + 1;
-
-    // Skip low surrogate after consuming a valid pair.
-    if (charBytes === 4) {
-      i++;
-      end = i + 1;
-    }
-  }
-
-  return str.substring(0, end);
 }
 
 /**
@@ -312,9 +266,6 @@ export class HttpServer {
     onSocketAccepted: async (_socket: any, transport: any) => {
       let input: any = null;
       let output: any = null;
-      let sin: any = null;
-      const converterStream: any = null;
-
       // Track this transport for cleanup on shutdown
       this.activeTransports.add(transport);
 
@@ -324,177 +275,20 @@ export class HttpServer {
         input = transport.openInputStream(0, 0, 0);
         output = transport.openOutputStream(0, 0, 0);
 
-        // 使用转换输入流来正确处理UTF-8编码
-        const converterStream = Cc[
-          "@mozilla.org/intl/converter-input-stream;1"
-        ].createInstance(Ci.nsIConverterInputStream);
-        converterStream.init(input, "UTF-8", 0, 0);
-
-        sin = Cc["@mozilla.org/scriptableinputstream;1"].createInstance(
-          Ci.nsIScriptableInputStream,
-        );
-        sin.init(input);
-
-        // 改进请求读取逻辑 - 读取完整的HTTP请求（包括body）
-        let requestText = "";
-        let totalBytesRead = 0;
-        const maxRequestSize = 1024 * 1024; // 1MB max request size
-        let waitAttempts = 0;
-        const maxWaitAttempts = 50; // Increase wait attempts for larger requests
-        let headersComplete = false;
-        let contentLength = 0;
-        let bodyStartIndex = -1;
-
+        const binary = Cc["@mozilla.org/binaryinputstream;1"]
+          .createInstance(Ci.nsIBinaryInputStream) as any;
+        binary.setInputStream(input);
+        let request;
         try {
-          // Step 1: Read headers until we find \r\n\r\n
-          while (totalBytesRead < maxRequestSize && !headersComplete) {
-            const bytesToRead = Math.min(4096, maxRequestSize - totalBytesRead);
-            const available = input.available();
-
-            // Attempt the read even when available === 0: the converter
-            // stream buffers up to 8KB drained from the socket per fill, and
-            // input.available() only reflects un-consumed raw socket bytes —
-            // gating reads on it strands buffered data and stalls the request
-            let chunk = "";
-            try {
-              const str: { value?: string } = {};
-              converterStream.readString(available > 0 ? Math.min(bytesToRead, available) : bytesToRead, str);
-              chunk = str.value || "";
-            } catch (converterError) {
-              // NS_BASE_STREAM_WOULD_BLOCK when both the converter buffer and
-              // the socket are empty; fall back to a raw read only when the
-              // socket reports data (decode failure on a live stream)
-              try {
-                chunk = available > 0 ? sin.read(Math.min(bytesToRead, available)) : "";
-              } catch {
-                chunk = "";
-              }
-            }
-
-            if (!chunk) {
-              if (available === 0) {
-                waitAttempts++;
-                if (waitAttempts > maxWaitAttempts) {
-                  ztoolkit.log(`[HttpServer] Timeout waiting for headers after ${waitAttempts} attempts, TotalBytes: ${totalBytesRead}`, "warn");
-                  break;
-                }
-                await new Promise((resolve) => setTimeout(resolve, 10));
-                continue;
-              }
-              // Socket reported data but the read returned nothing - EOF
-              break;
-            }
-
-            waitAttempts = 0;
-            requestText += chunk;
-            totalBytesRead += chunk.length;
-
-            // Check if headers are complete
-            bodyStartIndex = requestText.indexOf("\r\n\r\n");
-            if (bodyStartIndex !== -1) {
-              headersComplete = true;
-              // Parse Content-Length from headers
-              const headersSection = requestText.substring(0, bodyStartIndex);
-              const contentLengthMatch = headersSection.match(/Content-Length:\s*(\d+)/i);
-              if (contentLengthMatch) {
-                contentLength = parseInt(contentLengthMatch[1], 10);
-              }
-            }
-          }
-
-          // Step 2: Read body based on Content-Length (for POST requests)
-          if (headersComplete && contentLength > 0) {
-            const bodyStart = bodyStartIndex + 4; // Skip \r\n\r\n
-            // Content-Length is byte-denominated: compare UTF-8 byte counts,
-            // not UTF-16 char counts, or multibyte (CJK) bodies never satisfy
-            // the comparison and stall here until the wait timeout
-            let bodyBytesRead = getByteLength(requestText.substring(bodyStart));
-
-            ztoolkit.log(`[HttpServer] Reading body: Content-Length=${contentLength}, current=${bodyBytesRead}, remaining=${contentLength - bodyBytesRead}`);
-
-            waitAttempts = 0; // Reset wait counter for body reading
-            while (bodyBytesRead < contentLength) {
-              const available = input.available();
-              const budget = Math.min(8192, contentLength - bodyBytesRead);
-
-              // Attempt the read even when available === 0: body bytes may be
-              // sitting in the converter's internal buffer, drained from the
-              // socket during the header read (see header loop note)
-              let chunk = "";
-              try {
-                const str: { value?: string } = {};
-                converterStream.readString(available > 0 ? Math.min(budget, available) : budget, str);
-                chunk = str.value || "";
-              } catch (converterError) {
-                try {
-                  chunk = available > 0 ? sin.read(Math.min(budget, available)) : "";
-                } catch {
-                  chunk = "";
-                }
-              }
-
-              if (!chunk) {
-                if (available === 0) {
-                  waitAttempts++;
-                  if (waitAttempts > maxWaitAttempts) {
-                    ztoolkit.log(`[HttpServer] Timeout waiting for body after ${waitAttempts} attempts`, "warn");
-                    break;
-                  }
-                  await new Promise((resolve) => setTimeout(resolve, 10));
-                  continue;
-                }
-                // Socket reported data but the read returned nothing - EOF
-                break;
-              }
-
-              waitAttempts = 0;
-              requestText += chunk;
-              const chunkBytes = getByteLength(chunk);
-              bodyBytesRead += chunkBytes;
-              totalBytesRead += chunkBytes;
-            }
-          }
-        } catch (readError) {
-          ztoolkit.log(
-            `[HttpServer] Error reading request: ${readError}, BytesRead: ${totalBytesRead}, InputStream available: ${input?.available ? input.available() : 'N/A'}`,
-            "error",
-          );
-          requestText = requestText || "INVALID_REQUEST";
+          request = await readHttpRequest(binary);
+          if (!request) return;
+        } catch {
+          // Malformed or incomplete frames must never reach MCP.
+          request = { headers: "", body: "" };
         }
-
-        ztoolkit.log(`[HttpServer] Total bytes read: ${totalBytesRead}, request text length: ${requestText.length}`);
-
-        try {
-          if (converterStream) converterStream.close();
-        } catch (e) {
-          ztoolkit.log(
-            `[HttpServer] Error closing converter stream: ${e}`,
-            "error",
-          );
-        }
-
-        if (sin) sin.close();
-
-        // Handle empty connections (likely health checks or probes)
-        if (totalBytesRead === 0 && requestText.length === 0) {
-          ztoolkit.log(
-            `[HttpServer] Empty connection detected - likely health check/probe. Closing gracefully.`,
-            "info",
-          );
-          return; // Gracefully close without sending error response
-        }
-
+        const requestText = request.headers;
         const requestLine = requestText.split("\r\n")[0];
-        ztoolkit.log(
-          `[HttpServer] Received request: ${requestLine} (${requestText.length} bytes)`,
-        );
-
-        // 验证请求格式
         if (!requestLine || !requestLine.includes("HTTP/")) {
-          ztoolkit.log(
-            `[HttpServer] Invalid request format - RequestLine: "${requestLine || '<empty>'}", TotalBytes: ${totalBytesRead}, RequestLength: ${requestText.length}, RequestPreview: "${requestText.substring(0, 100).replace(/\r?\n/g, '\\n')}"`,
-            "error",
-          );
           try {
             const badRequestResult = {
               status: 400,
@@ -527,29 +321,7 @@ export class HttpServer {
           const query = new URLSearchParams(url.search);
           const path = url.pathname;
           
-          // 提取POST请求的body
-          let requestBody = "";
-          if (method === "POST") {
-            const bodyStart = requestText.indexOf("\r\n\r\n");
-            if (bodyStart !== -1) {
-              const rawBody = requestText.substring(bodyStart + 4);
-
-              // Only consume the current request body. Extra bytes may belong to
-              // a pipelined next request on the same socket.
-              if (contentLength > 0) {
-                requestBody = sliceByUtf8Bytes(rawBody, contentLength);
-                const rawBodyBytes = getByteLength(rawBody);
-                if (rawBodyBytes > contentLength) {
-                  ztoolkit.log(
-                    `[HttpServer] Detected trailing bytes after request body (${rawBodyBytes - contentLength} bytes), ignoring extra data for this request`,
-                    "warn",
-                  );
-                }
-              } else {
-                requestBody = rawBody;
-              }
-            }
-          }
+          const requestBody = method === "POST" ? request.body : "";
 
           // Extract existing session ID or create new one for MCP requests
           let sessionId: string | undefined;
@@ -794,6 +566,33 @@ export class HttpServer {
     },
   };
 
+  /**
+   * Tool documentation for /capabilities, derived from the live MCP server's
+   * visible tool list so name, description and inputSchema always match
+   * tools/list (same visibility rule as F07). Without an MCP server the
+   * fallback is the static read-only set, never write or nonexistent tools.
+   */
+  private getCapabilitiesTools(): Array<{ name: string; description: string; inputSchema: any }> {
+    const mapTool = (tool: any) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+    });
+
+    if (this.mcpServer) {
+      try {
+        const tools = this.mcpServer.getVisibleTools();
+        if (Array.isArray(tools) && tools.length > 0) {
+          return tools.map(mapTool);
+        }
+      } catch (error) {
+        ztoolkit.log(`[HttpServer] Failed to derive capabilities tools: ${error}`, "error");
+      }
+    }
+
+    return getReadOnlyToolDefinitions().map(mapTool);
+  }
+
 /**
  * Get comprehensive capabilities and API documentation
  */
@@ -801,7 +600,7 @@ private getCapabilities() {
   return {
     serverInfo: {
       name: "zotero-manager-mcp",
-      version: "1.2.2",
+      version: "3.0.0",
       description: "Model Context Protocol integration for Zotero metadata management",
       author: "eric-sly",
       repository: "https://github.com/eric-sly/zotero-mcp-manager",
@@ -815,7 +614,7 @@ private getCapabilities() {
         description: "Full MCP protocol support for AI clients"
       },
       rest: {
-        version: "1.2.2",
+        version: "3.0.0",
         description: "REST API for direct HTTP access",
         baseUrl: `http://127.0.0.1:${this.port}`
       }
@@ -841,188 +640,7 @@ private getCapabilities() {
         markdown: false
       }
     },
-    tools: [
-      {
-        name: "get_libraries",
-        description: "List all Zotero libraries available in the current client. Returns: [{libraryID, name, libraryType}]",
-        category: "retrieval",
-        parameters: {
-          limit: { type: "number", description: "Maximum results to return", required: false },
-          offset: { type: "number", description: "Pagination offset", required: false }
-        }
-      },
-      {
-        name: "search_libraries",
-        description: "Search libraries by name. Returns: [{libraryID, name, libraryType}]",
-        category: "retrieval",
-        parameters: {
-          q: { type: "string", description: "Library name search query", required: true },
-          limit: { type: "number", description: "Maximum results to return", required: false },
-          offset: { type: "number", description: "Pagination offset", required: false }
-        }
-      },
-      {
-        name: "search_library",
-        description: "Search the Zotero library with advanced parameters including boolean operators, relevance scoring, fulltext search, and pagination. Returns: {query, pagination, searchTime, results: [{key, title, creators, date, attachments: [{key, filename, filePath, contentType, linkMode}], fulltextMatch: {query, mode, attachments: [{snippet, score}], notes: [{snippet, score}]}}], searchFeatures, version}",
-        category: "search",
-        parameters: {
-          libraryID: { type: "number", description: "Optional target Zotero library ID. Defaults to the user library when omitted.", required: false },
-          q: { type: "string", description: "General search query", required: false },
-          title: { type: "string", description: "Title search", required: false },
-          titleOperator: { 
-            type: "string", 
-            enum: ["contains", "exact", "startsWith", "endsWith", "regex"],
-            description: "Title search operator",
-            required: false
-          },
-          yearRange: { type: "string", description: "Year range (e.g., '2020-2023')", required: false },
-          fulltext: { type: "string", description: "Full-text search in attachments and notes", required: false },
-          fulltextMode: { 
-            type: "string", 
-            enum: ["attachment", "note", "both"],
-            description: "Full-text search mode: 'attachment' (PDFs only), 'note' (notes only), 'both' (default)",
-            required: false 
-          },
-          fulltextOperator: { 
-            type: "string", 
-            enum: ["contains", "exact", "regex"],
-            description: "Full-text search operator (default: 'contains')",
-            required: false 
-          },
-          relevanceScoring: { type: "boolean", description: "Enable relevance scoring", required: false },
-          sort: { 
-            type: "string", 
-            enum: ["relevance", "date", "title", "year"],
-            description: "Sort order",
-            required: false
-          },
-          limit: { type: "number", description: "Maximum results to return", required: false },
-          offset: { type: "number", description: "Pagination offset", required: false }
-        },
-        examples: [
-          { query: { q: "machine learning" }, description: "Basic text search" },
-          { query: { title: "deep learning", titleOperator: "contains" }, description: "Title-specific search" },
-          { query: { yearRange: "2020-2023", sort: "relevance" }, description: "Year-filtered search with relevance sorting" },
-          { query: { fulltext: "neural networks", fulltextMode: "attachment" }, description: "Full-text search in PDF attachments only" },
-          { query: { fulltext: "methodology", fulltextMode: "both", fulltextOperator: "exact" }, description: "Exact full-text search in both attachments and notes" }
-        ]
-      },
-      {
-        name: "search_annotations",
-        description: "Search all notes, PDF annotations and highlights with smart content processing",
-        category: "search",
-        parameters: {
-          libraryID: { type: "number", description: "Optional target Zotero library ID. Defaults to the user library when omitted.", required: false },
-          q: { type: "string", description: "Search query for content, comments, and tags", required: false },
-          type: { 
-            type: "string", 
-            enum: ["note", "highlight", "annotation", "ink", "text", "image"],
-            description: "Filter by annotation type",
-            required: false
-          },
-          detailed: { type: "boolean", description: "Return detailed content (default: false for preview)", required: false },
-          limit: { type: "number", description: "Maximum results (preview: 20, detailed: 50)", required: false },
-          offset: { type: "number", description: "Pagination offset", required: false }
-        },
-        examples: [
-          { query: { q: "important findings" }, description: "Search annotation content" },
-          { query: { type: "highlight", detailed: true }, description: "Get detailed highlights" }
-        ]
-      },
-      {
-        name: "get_item_details",
-        description: "Get detailed information for a specific item including metadata, abstract, attachments info, notes, and tags but not fulltext content. Returns: {key, title, creators, date, itemType, publicationTitle, volume, issue, pages, DOI, url, abstractNote, tags, notes: [note_content], attachments: [{key, title, path, contentType, filename, url, linkMode, hasFulltext, size}]}",
-        category: "retrieval",
-        parameters: {
-          libraryID: { type: "number", description: "Optional target Zotero library ID. Defaults to the user library when omitted.", required: false },
-          itemKey: { type: "string", description: "Unique item key", required: true }
-        },
-        examples: [
-          { query: { itemKey: "ABCD1234" }, description: "Get item by key" }
-        ]
-      },
-      {
-        name: "get_annotation_by_id",
-        description: "Get complete content of a specific annotation by ID",
-        category: "retrieval",
-        parameters: {
-          annotationId: { type: "string", description: "Annotation ID", required: true }
-        }
-      },
-      {
-        name: "get_annotations_batch",
-        description: "Get complete content of multiple annotations by IDs",
-        category: "retrieval",
-        parameters: {
-          ids: { 
-            type: "array", 
-            items: { type: "string" },
-            description: "Array of annotation IDs",
-            required: true
-          }
-        }
-      },
-      {
-        name: "get_item_pdf_content",
-        description: "Extract text content from PDF attachments",
-        category: "retrieval",
-        parameters: {
-          itemKey: { type: "string", description: "Item key", required: true },
-          page: { type: "number", description: "Specific page number (optional)", required: false }
-        }
-      },
-      {
-        name: "get_collections",
-        description: "Get list of all collections in the library",
-        category: "collections",
-        parameters: {
-          libraryID: { type: "number", description: "Optional target Zotero library ID. Defaults to the user library when omitted.", required: false },
-          limit: { type: "number", description: "Maximum results to return", required: false },
-          offset: { type: "number", description: "Pagination offset", required: false }
-        }
-      },
-      {
-        name: "search_collections",
-        description: "Search collections by name",
-        category: "collections",
-        parameters: {
-          libraryID: { type: "number", description: "Optional target Zotero library ID. Defaults to the user library when omitted.", required: false },
-          q: { type: "string", description: "Collection name search query", required: true },
-          limit: { type: "number", description: "Maximum results to return", required: false },
-          offset: { type: "number", description: "Pagination offset", required: false }
-        }
-      },
-      {
-        name: "get_collection_details",
-        description: "Get detailed information about a specific collection",
-        category: "collections",
-        parameters: {
-          collectionKey: { type: "string", description: "Collection key", required: true },
-          libraryID: { type: "number", description: "Optional target Zotero library ID. Defaults to the user library when omitted.", required: false }
-        }
-      },
-      {
-        name: "get_collection_items",
-        description: "Get items in a specific collection",
-        category: "collections",
-        parameters: {
-          collectionKey: { type: "string", description: "Collection key", required: true },
-          libraryID: { type: "number", description: "Optional target Zotero library ID. Defaults to the user library when omitted.", required: false },
-          limit: { type: "number", description: "Maximum results to return", required: false },
-          offset: { type: "number", description: "Pagination offset", required: false }
-        }
-      },
-      {
-        name: "get_item_abstract",
-        description: "Get the abstract/summary of a specific item",
-        category: "retrieval",
-        parameters: {
-          libraryID: { type: "number", description: "Optional target Zotero library ID. Defaults to the user library when omitted.", required: false },
-          itemKey: { type: "string", description: "Item key", required: true },
-          format: { type: "string", enum: ["json", "text"], description: "Response format (default: json)", required: false }
-        }
-      }
-    ],
+    tools: this.getCapabilitiesTools(),
     endpoints: {
       mcp: {
         "/mcp": {

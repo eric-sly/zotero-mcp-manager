@@ -103,9 +103,9 @@ PDF 抽取（pdfProcessor/pdfService）、全文服务（fulltextService）、�
 
 ## 构建与安装
 
-1. 源码 clone/copy 到本目录（`E:\Agents\产出\zotero-mcp-manager\source`），重新 `git init`
+1. 源码 clone/copy 到本目录（`<workspace>/zotero-mcp-manager/source`），重新 `git init`
 2. `npm install` + `npm run build` → `.scaffold/build/zotero-mcp-plugin.xpi`
-3. **备份当前官方版 xpi**：`C:\Users\sly\AppData\Roaming\Zotero\Zotero\Profiles\uwaqfgd7.default\extensions\zotero-mcp-plugin@autoagent.my.xpi`（复制留存，防回退）
+3. **备份当前官方版 xpi**：`%APPDATA%\Zotero\Zotero\Profiles\<profile>\extensions\zotero-mcp-plugin@autoagent.my.xpi`（复制留存，防回退）
 4. 安装新 xpi 到 Zotero（需重启 Zotero，新旧并存）
 5. 在 ZCode 里验证 MCP 工具（若端口冲突需调新插件端口）
 
@@ -124,7 +124,7 @@ PDF 抽取（pdfProcessor/pdfService）、全文服务（fulltextService）、�
 
 ## 环境备注
 
-- 本机 Zotero 10.0（`C:\Program Files\Zotero\zotero.exe`），官方版 v1.5.0 插件位于 `...\Profiles\uwaqfgd7.default\extensions\zotero-mcp-plugin@autoagent.my.xpi`，MCP 端口 23120
+- 本机 Zotero 10.0（`C:\Program Files\Zotero\zotero.exe`），官方版 v1.5.0 插件位于 `...\Profiles\<profile>\extensions\zotero-mcp-plugin@autoagent.my.xpi`，MCP 端口 23120
 - 官方版 tools/list 共 27 个工具；v1.5.0 语义索引 0 向量（未配嵌入）
 - 副机 192.168.1.105 Ollama（11434）可作将来嵌入后端（本次不涉及）
 

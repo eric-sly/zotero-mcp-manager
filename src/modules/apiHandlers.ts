@@ -166,6 +166,8 @@ export async function handleSearchLibraries(
 export async function handleGetItem(
   params: Record<string, string>,
   query: URLSearchParams,
+  resolvedItem?: any,
+  options?: { redactNativeErrors?: boolean; redactedMessage?: string },
 ): Promise<HttpResponse> {
   const itemKey = params[1];
   if (!itemKey) {
@@ -179,10 +181,9 @@ export async function handleGetItem(
 
   try {
     const libraryID = resolveLibraryID(query);
-    const item = await Zotero.Items.getByLibraryAndKeyAsync(
-      libraryID,
-      itemKey,
-    );
+    const item =
+      resolvedItem ??
+      (await Zotero.Items.getByLibraryAndKeyAsync(libraryID, itemKey));
 
     if (!item) {
       return {
@@ -195,7 +196,7 @@ export async function handleGetItem(
 
     const fieldsParam = query.get("fields");
     const fields = fieldsParam ? fieldsParam.split(",") : undefined;
-    const formattedItem = await formatItem(item, fields);
+    const formattedItem = await formatItem(item, fields, options);
 
     return {
       status: 200,
@@ -204,6 +205,18 @@ export async function handleGetItem(
       body: JSON.stringify(formattedItem),
     };
   } catch (e) {
+    if (options?.redactNativeErrors === true) {
+      const message =
+        options.redactedMessage ||
+        "Unable to read item details for the type change preview";
+      Zotero.logError(new Error(message));
+      return {
+        status: 500,
+        statusText: "Internal Server Error",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ error: message }),
+      };
+    }
     const error = e instanceof Error ? e : new Error(String(e));
     const status = (error as any).status || 500;
     Zotero.logError(error);
@@ -325,6 +338,10 @@ export async function handleGetCollections(
     const direction = query.get("direction") || "asc";
     const recursive = query.get("recursive") === "true";
     const parentCollection = query.get("parentCollection");
+    const allLevels = query.get("allLevels") === "true";
+    if (allLevels && (recursive || parentCollection)) {
+      throw new MCPError(400, "allLevels cannot be combined with recursive or parentCollection");
+    }
 
     let collections: Zotero.Collection[] = [];
     if (parentCollection) {
@@ -345,8 +362,7 @@ export async function handleGetCollections(
       const childIDs = parent.getChildCollections(true);
       collections = Zotero.Collections.get(childIDs) as Zotero.Collection[];
     } else {
-      // getByLibrary without the second parameter returns only top-level collections
-      collections = Zotero.Collections.getByLibrary(libraryID) as Zotero.Collection[];
+      collections = [...Zotero.Collections.getByLibrary(libraryID, allLevels)];
     }
 
     // Sorting
@@ -355,7 +371,7 @@ export async function handleGetCollections(
       const bVal = b[sort] || "";
       if (aVal < bVal) return direction === "asc" ? -1 : 1;
       if (aVal > bVal) return direction === "asc" ? 1 : -1;
-      return 0;
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
     });
 
     // When recursive, return the full nested tree (pagination does not apply)
@@ -1057,7 +1073,12 @@ export async function handleCreateCollection(
  */
 export async function handleUpdateCollection(
   params: Record<string, string>,
-  body: { name?: string; parentCollection?: string; libraryID?: number },
+  body: {
+    name?: string;
+    parentCollection?: string;
+    deleted?: boolean;
+    libraryID?: number;
+  },
 ): Promise<HttpResponse> {
   try {
     const collectionKey = params[1];
@@ -1087,6 +1108,71 @@ export async function handleUpdateCollection(
       };
     }
 
+    if (body.deleted === true) {
+      return collectionMutationResponse(400, {
+        success: false,
+        error:
+          "deleted: true is not supported by update_collection. Use delete_collection " +
+          "to move a collection and its descendants to the trash (recoverable), or " +
+          "delete_collection with permanent: true for irreversible deletion.",
+      });
+    }
+
+    if (body.deleted === false) {
+      // Restore path: only the trash flag may change, so a restore can never
+      // silently rename or reparent the collection.
+      if (body.name !== undefined || body.parentCollection !== undefined) {
+        return collectionMutationResponse(400, {
+          success: false,
+          error:
+            "Cannot rename or move a collection while restoring it from the trash. " +
+            "Call update_collection with only collectionKey and deleted: false, then " +
+            "apply the rename or move separately.",
+        });
+      }
+
+      if (collection.deleted !== true) {
+        return collectionMutationResponse(400, {
+          success: false,
+          inTrash: false,
+          error: `Collection ${collectionKey} is not in the trash, so there is nothing to restore.`,
+        });
+      }
+
+      const previousName = collection.name;
+      const previousParentCollection = collection.parentKey;
+      collection.deleted = false;
+      await collection.saveTx();
+
+      const restored = Zotero.Collections.get(collection.id);
+      if (!restored || restored.deleted === true) {
+        return collectionMutationResponse(500, {
+          success: false,
+          inTrash: true,
+          error: `Zotero did not restore collection ${collectionKey}; it is still in the trash.`,
+        });
+      }
+
+      ztoolkit.log(
+        `[ApiHandlers] Restored collection from trash: ${collectionKey}`,
+      );
+
+      return collectionMutationResponse(200, {
+        ...formatCollectionBrief(collection),
+        inTrash: false,
+        restored: true,
+        unchanged: {
+          name: previousName === collection.name,
+          parentCollection: previousParentCollection === collection.parentKey,
+        },
+      });
+    }
+
+    // Validate the complete request before mutating the in-memory collection,
+    // so a rejected move can never leave a rename or reparent behind.
+    let nextName: string | undefined;
+    let nextParentKey: string | false | undefined;
+
     if (body.name !== undefined) {
       if (body.name.trim().length === 0) {
         return {
@@ -1096,13 +1182,13 @@ export async function handleUpdateCollection(
           body: JSON.stringify({ error: "Collection name cannot be empty" }),
         };
       }
-      collection.name = body.name.trim();
+      nextName = body.name.trim();
     }
 
     if (body.parentCollection !== undefined) {
       if (body.parentCollection === "") {
         // Move to top level
-        (collection as any).parentKey = false;
+        nextParentKey = false;
       } else {
         if (body.parentCollection === collectionKey) {
           return {
@@ -1136,7 +1222,18 @@ export async function handleUpdateCollection(
             }),
           };
         }
-        collection.parentKey = body.parentCollection;
+        nextParentKey = body.parentCollection;
+      }
+    }
+
+    if (nextName !== undefined) {
+      collection.name = nextName;
+    }
+    if (nextParentKey !== undefined) {
+      if (nextParentKey === false) {
+        (collection as any).parentKey = false;
+      } else {
+        collection.parentKey = nextParentKey;
       }
     }
 
@@ -1147,7 +1244,11 @@ export async function handleUpdateCollection(
       status: 200,
       statusText: "OK",
       headers: { "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify(formatCollectionBrief(collection)),
+      body: JSON.stringify({
+        ...formatCollectionBrief(collection),
+        inTrash: collection.deleted === true,
+        restored: false,
+      }),
     };
   } catch (e) {
     const error = e instanceof Error ? e : new Error(String(e));
@@ -1162,11 +1263,221 @@ export async function handleUpdateCollection(
 }
 
 /**
+ * JSON envelope shared by the collection delete/restore paths (F08).
+ */
+function collectionMutationResponse(
+  status: number,
+  payload: unknown,
+): HttpResponse {
+  return {
+    status,
+    statusText:
+      status === 200
+        ? "OK"
+        : status === 400
+          ? "Bad Request"
+          : "Internal Server Error",
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+    body: JSON.stringify(payload),
+  };
+}
+
+/**
+ * Whether the library has a trash at all. Without one, Zotero's collection
+ * trash path erases items instead of trashing them, so callers must refuse
+ * rather than fall back to a permanent delete.
+ */
+function libraryHasTrashSupport(libraryID: number): boolean {
+  const libraries = Zotero.Libraries as unknown as {
+    hasTrash?: (id: number) => boolean;
+  };
+  if (typeof libraries?.hasTrash !== "function") return false;
+  try {
+    return libraries.hasTrash(libraryID) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Walk a collection and every descendant collection through Zotero's own
+ * parent relations, so the trash path and the reported statistics describe
+ * the same set of collections.
+ */
+function collectCollectionSubtree(
+  root: Zotero.Collection,
+  includeTrashed = false,
+): {
+  collections: Zotero.Collection[];
+  collectionIDs: Set<number>;
+} {
+  const collections: Zotero.Collection[] = [];
+  const collectionIDs = new Set<number>();
+  const queue: Zotero.Collection[] = [root];
+
+  while (queue.length > 0) {
+    const current = queue.shift() as Zotero.Collection;
+    if (!current || collectionIDs.has(current.id)) continue;
+    collectionIDs.add(current.id);
+    collections.push(current);
+
+    for (const childID of
+      current.getChildCollections(true, includeTrashed) || []) {
+      if (collectionIDs.has(childID)) continue;
+      const child = Zotero.Collections.get(childID);
+      if (child) queue.push(child);
+    }
+  }
+
+  return { collections, collectionIDs };
+}
+
+/**
+ * Every item stored directly in any collection of a subtree.
+ */
+function collectSubtreeItems(
+  collections: Zotero.Collection[],
+): Zotero.Item[] {
+  const itemIDs = new Set<number>();
+  for (const collection of collections) {
+    for (const itemID of collection.getChildItems(true) || []) {
+      itemIDs.add(itemID);
+    }
+  }
+
+  const items: Zotero.Item[] = [];
+  for (const itemID of itemIDs) {
+    const item = Zotero.Items.get(itemID);
+    if (item) items.push(item);
+  }
+  return items;
+}
+
+/**
+ * Items that will also leave their other collections when the subtree is
+ * trashed with deleteItems=true, which is the surprising half of a collection
+ * delete.
+ */
+function describeMultiCollectionItems(
+  items: Zotero.Item[],
+  subtreeCollectionIDs: Set<number>,
+): Array<{ key: string; otherCollections: string[] }> {
+  const entries: Array<{ key: string; otherCollections: string[] }> = [];
+
+  for (const item of items) {
+    const otherIDs = item
+      .getCollections()
+      .filter((collectionID) => !subtreeCollectionIDs.has(collectionID));
+    if (otherIDs.length === 0) continue;
+
+    entries.push({
+      key: item.key,
+      otherCollections: otherIDs.map((collectionID) => {
+        const other = Zotero.Collections.get(collectionID);
+        return other ? other.key : String(collectionID);
+      }),
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Report items that belong to other collections and would leave them when
+ * deleteItems actually moves items. When no items move (deleteItems=false or
+ * deleteItems skipped because the collection is already in the trash), the
+ * report is empty and says so instead of listing items that stay put.
+ */
+function buildMultiCollectionReport(
+  entries: Array<{ key: string; otherCollections: string[] }>,
+  deleteItemsEffective: boolean,
+): {
+  count: number;
+  keys: string[];
+  items: Array<{ key: string; otherCollections: string[] }>;
+  deleteItems: boolean;
+  note: string;
+} {
+  if (!deleteItemsEffective) {
+    return {
+      count: 0,
+      keys: [],
+      items: [],
+      deleteItems: false,
+      note:
+        "deleteItems does not apply to this call, so no items move and no item leaves its other collections.",
+    };
+  }
+  return {
+    count: entries.length,
+    keys: entries.map((entry) => entry.key),
+    items: entries,
+    deleteItems: true,
+    note:
+      entries.length > 0
+        ? "These items also belong to other collections and leave those collections when deleteItems moves them to the trash."
+        : "No item in this subtree also belongs to another collection.",
+  };
+}
+
+/**
+ * Why the recoverable path is unavailable, or null when it can run. Every
+ * blocker is a hard refusal: the caller must never fall back to erasing.
+ */
+function describeCollectionTrashBlocker(
+  collection: Zotero.Collection,
+  libraryID: number,
+  deleteItems: boolean,
+): { reason: string; message: string } | null {
+  if (collection.deleted === true) {
+    return {
+      reason: "already-in-trash",
+      message:
+        `Collection ${collection.key} is already in the trash. Use update_collection ` +
+        `with deleted: false to restore it, or delete_collection with permanent: true ` +
+        `to erase it irreversibly.`,
+    };
+  }
+
+  if (!libraryHasTrashSupport(libraryID)) {
+    return {
+      reason: "library-has-no-trash",
+      message:
+        `Refusing to delete collection ${collection.key}: library ${libraryID} has no trash. ` +
+        (deleteItems
+          ? "With deleteItems=true the items in the collection and its subcollections would be permanently erased instead of moved to the trash, and the collection itself could not be restored. "
+          : "The collection itself could not be moved to the trash, so deleting it would be irreversible. ") +
+        "Nothing was deleted. Call delete_collection with permanent: true if irreversible deletion is really intended.",
+    };
+  }
+
+  const trashable = collection as unknown as { trash?: unknown };
+  if (
+    typeof trashable.trash !== "function" ||
+    typeof collection.saveTx !== "function"
+  ) {
+    return {
+      reason: "collection-trash-unsupported",
+      message:
+        `Refusing to delete collection ${collection.key}: this Zotero version cannot move ` +
+        "collections to the trash, so the deletion could not be undone. Nothing was deleted. " +
+        "Call delete_collection with permanent: true if irreversible deletion is really intended.",
+    };
+  }
+
+  return null;
+}
+
+/**
  * Handles deleting a collection.
+ *
+ * The default path moves the collection and its descendant collections to the
+ * Zotero trash, which is recoverable. Passing permanent: true is the only way
+ * to erase them, and it is never reached by accident.
  */
 export async function handleDeleteCollection(
   params: Record<string, string>,
-  body: { deleteItems?: boolean; libraryID?: number },
+  body: { deleteItems?: boolean; permanent?: boolean; libraryID?: number },
 ): Promise<HttpResponse> {
   try {
     const collectionKey = params[1];
@@ -1197,27 +1508,220 @@ export async function handleDeleteCollection(
     }
 
     const name = collection.name;
-    const numItems = collection.getChildItems(true).length;
-    const numSubcollections = collection.getChildCollections(true).length;
+    const deleteItems = body.deleteItems === true;
+    const permanent = body.permanent === true;
 
-    await collection.eraseTx({ deleteItems: body.deleteItems ?? false });
-    ztoolkit.log(`[ApiHandlers] Deleted collection: ${collectionKey} - ${name}`);
+    // Measure the whole subtree before mutating anything, so the response
+    // describes what actually changed instead of what was intended. A
+    // collection already in the trash is erased together with its trashed
+    // descendants, so its subtree walk must include trashed collections.
+    const collectionWasInTrash = collection.deleted === true;
+    // Zotero's Collection#_eraseData always calls getDescendents(false, null,
+    // true) and erases every descendant, including ones already in the trash,
+    // no matter whether the root itself is trashed. Collection#trash uses
+    // getDescendents(false, null, false) and skips trashed descendants. Match
+    // each branch so the reported statistics and key lists are complete.
+    const subtreeIncludesTrashed = permanent === true;
+    const { collections: subtreeCollections, collectionIDs } =
+      collectCollectionSubtree(collection, subtreeIncludesTrashed);
+    // For a live root, eraseTx moves items via trash() before erasing the
+    // collections. Skip entire trashed branches for items, even when a
+    // descendant below a trashed parent is itself live. Keep the full set of
+    // erased collection IDs when classifying outside memberships. A root
+    // already in the trash retains its historical subtree inventory.
+    const itemCollections =
+      permanent &&
+      !collectionWasInTrash &&
+      subtreeCollections.some((c) => c.deleted)
+        ? collectCollectionSubtree(collection).collections
+        : subtreeCollections;
+    const subtreeItems = collectSubtreeItems(itemCollections);
+    const multiCollectionItems = describeMultiCollectionItems(
+      subtreeItems,
+      collectionIDs,
+    );
 
-    return {
-      status: 200,
-      statusText: "OK",
-      headers: { "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify({
-        success: true,
-        deleted: {
-          key: collectionKey,
-          name,
-          numItems,
-          numSubcollections,
-          itemsDeleted: body.deleteItems ?? false,
-        },
-      }),
+    const before = {
+      directItems: collection.getChildItems(true).length,
+      descendantCollections: subtreeCollections.length - 1,
+      descendantItems: subtreeItems.length,
     };
+    const descendantCollectionKeys = subtreeCollections
+      .slice(1)
+      .map((entry) => entry.key);
+    const affected = {
+      collections: subtreeCollections.length,
+      collectionKeys: subtreeCollections.map((entry) => entry.key),
+      descendantCollectionKeys,
+      items: subtreeItems.length,
+    };
+    // Legacy fields keep their original meaning for existing callers.
+    const legacyDeleted = {
+      key: collectionKey,
+      name,
+      numItems: before.directItems,
+      numSubcollections: collection.getChildCollections(
+        true,
+        subtreeIncludesTrashed,
+      ).length,
+      itemsDeleted: deleteItems,
+    };
+
+    if (permanent) {
+      // Explicitly requested, and the only branch allowed to erase.
+      const libraryHasTrash = libraryHasTrashSupport(libraryID);
+      // Zotero's Collection#_eraseData skips trash() for a collection that is
+      // already in the trash, so deleteItems has no effect in that case: the
+      // items stay in the library.
+      const deleteItemsApplied =
+        deleteItems && !collectionWasInTrash && subtreeItems.length > 0;
+      const itemsMovedToTrash = deleteItemsApplied && libraryHasTrash;
+      const itemsErased = deleteItemsApplied && !libraryHasTrash;
+      const permanentMultiCollectionReport = buildMultiCollectionReport(
+        multiCollectionItems,
+        deleteItemsApplied,
+      );
+      let itemNote: string;
+      if (collectionWasInTrash) {
+        itemNote =
+          "The collection was already in the trash before this call, so Zotero erases only the collection records and skips trashing its items: deleteItems has no effect and the items remain in the library.";
+      } else if (!deleteItems) {
+        itemNote = "deleteItems was false, so the items remain in the library.";
+      } else if (!deleteItemsApplied) {
+        itemNote =
+          "There were no eligible items in the live subtree. No items were moved or erased.";
+      } else if (libraryHasTrash) {
+        itemNote =
+          "Items in the live subtree were moved to the Zotero trash and can still be restored individually.";
+      } else {
+        itemNote =
+          "This library has no trash, so items in the live subtree were erased as well.";
+      }
+      await collection.eraseTx({ deleteItems });
+      ztoolkit.log(
+        `[ApiHandlers] Permanently deleted collection: ${collectionKey} - ${name}`,
+      );
+
+      return collectionMutationResponse(200, {
+        success: true,
+        mode: "permanent",
+        movedToTrash: false,
+        // "recoverable" is about the collection subtree only: items follow
+        // their own trash semantics, which eraseTx already preserved.
+        recoverable: false,
+        permanentlyDeleted: true,
+        // The legacy field must report the effect, not the request: when the
+        // collection was already trashed, deleteItems was skipped.
+        deleted: { ...legacyDeleted, itemsDeleted: deleteItemsApplied },
+        before,
+        affected,
+        multiCollectionItems: permanentMultiCollectionReport,
+        permanent: {
+          collectionsErased: true,
+          collectionsRecoverable: false,
+          collectionWasInTrash,
+          deleteItemsRequested: deleteItems,
+          deleteItemsApplied,
+          itemsMovedToTrash,
+          itemsErased,
+          itemsRecoverable: !itemsErased,
+          note: `The collection ${collectionKey} and its descendant collections were permanently deleted and cannot be restored. ${itemNote}`,
+        },
+        restore: null,
+      });
+    }
+
+    const blocker = describeCollectionTrashBlocker(
+      collection,
+      libraryID,
+      deleteItems,
+    );
+    if (blocker) {
+      ztoolkit.log(
+        `[ApiHandlers] Refused to delete collection ${collectionKey}: ${blocker.reason}`,
+      );
+      return collectionMutationResponse(400, {
+        success: false,
+        refused: true,
+        reason: blocker.reason,
+        error: blocker.message,
+        deleted: legacyDeleted,
+        before,
+        affected,
+        multiCollectionItems: buildMultiCollectionReport(
+          multiCollectionItems,
+          false,
+        ),
+      });
+    }
+
+    // Zotero's own path: _saveData sees the deleted flag and calls
+    // Collection#trash({ ...env, isNew }), where env.options is this object.
+    collection.deleted = true;
+    await collection.saveTx({ deleteItems } as any);
+
+    // Self-check by reading the state back instead of trusting the write.
+    const reread = Zotero.Collections.get(collection.id);
+    if (!reread || reread.deleted !== true) {
+      return collectionMutationResponse(500, {
+        success: false,
+        reason: "trash-not-applied",
+        error:
+          `Zotero did not move collection ${collectionKey} to the trash; ` +
+          "nothing was erased and the collection is unchanged.",
+        deleted: legacyDeleted,
+        before,
+        affected,
+        multiCollectionItems: buildMultiCollectionReport(
+          multiCollectionItems,
+          false,
+        ),
+      });
+    }
+
+    ztoolkit.log(
+      `[ApiHandlers] Moved collection to trash: ${collectionKey} - ${name}`,
+    );
+
+    return collectionMutationResponse(200, {
+      success: true,
+      mode: "trash",
+      movedToTrash: true,
+      recoverable: true,
+      permanentlyDeleted: false,
+      deleted: legacyDeleted,
+      before,
+      affected,
+      multiCollectionItems: buildMultiCollectionReport(
+        multiCollectionItems,
+        deleteItems,
+      ),
+      trash: {
+        deleteItems,
+        itemsMovedToTrash: deleteItems,
+        collectionsTrashed: subtreeCollections.filter(
+          (entry) => entry.deleted === true,
+        ).length,
+      },
+      verified: {
+        inTrash: reread.deleted === true,
+      },
+      restore: {
+        tool: "update_collection",
+        arguments: { collectionKey, deleted: false },
+        restoresOnlyThisCollection: true,
+        descendantCollectionsRemaining: descendantCollectionKeys.length,
+        descendantCollectionKeys,
+        hint:
+          `update_collection { collectionKey: "${collectionKey}", deleted: false } restores only this collection. ` +
+          (descendantCollectionKeys.length > 0
+            ? `Its ${descendantCollectionKeys.length} descendant collection(s) are still in the trash and must be restored individually with update_collection { collectionKey, deleted: false }: ${descendantCollectionKeys.join(", ")}. `
+            : "It has no descendant collections to restore. ") +
+          (deleteItems
+            ? "Items moved to the trash must be restored separately in Zotero."
+            : "No items were moved to the trash."),
+      },
+    });
   } catch (e) {
     const error = e instanceof Error ? e : new Error(String(e));
     Zotero.logError(error);

@@ -5,13 +5,14 @@
 
 declare let ztoolkit: ZToolkit;
 
-import { TextFormatter } from './textFormatter';
+import { TextFormatter, safeTruncate } from './textFormatter';
 
 // 注释内容接口
 export interface AnnotationContent {
   id: string;
   itemKey: string;
   parentKey?: string;
+  sourceItemKey?: string;
   type: "note" | "highlight" | "annotation" | "ink" | "text" | "image";
   content: string;
   text?: string; // 高亮的原始文本
@@ -21,8 +22,10 @@ export interface AnnotationContent {
   dateAdded: string;
   dateModified: string;
   page?: number;
+  pageLabel?: string; // Keep non-numeric labels and leading zeros.
   position?: any; // PDF中的位置信息
   sortIndex?: number;
+  rawSortIndex?: string;
 }
 
 // 搜索参数
@@ -36,6 +39,7 @@ export interface AnnotationSearchParams {
   dateRange?: string; // 日期范围
   hasComment?: boolean; // 是否有评论
   limit?: string;
+  internalMaxLimit?: number;
   offset?: string;
   sort?: string; // dateAdded, dateModified, position
   direction?: string;
@@ -44,26 +48,54 @@ export interface AnnotationSearchParams {
 }
 
 export class AnnotationService {
+  /** Read just the requested subtrees, without global search or per-item limits. */
+  async searchWithinItems(
+    keys: string[] | undefined,
+    params: AnnotationSearchParams,
+  ): Promise<AnnotationContent[]> {
+    if (!Array.isArray(keys) || !keys.length ||
+        keys.some(k => typeof k !== "string" || !k.trim())) {
+      throw new Error("Strict scope requires non-empty itemKeys or itemIDs");
+    }
+    const library = params.libraryID ?? Zotero.Libraries.userLibraryID;
+    const rows = new Map<string, AnnotationContent>();
+    const seen = new Set<string>();
+    const visit = (item: Zotero.Item, source: string) => {
+      if (item.deleted || item.libraryID !== library || seen.has(item.key)) return;
+      seen.add(item.key);
+      if (item.isRegularItem()) {
+        for (const id of [...item.getNotes(false), ...item.getAttachments(false)]) {
+          const child = Zotero.Items.get(id);
+          if (child) visit(child, source);
+        }
+      } else if (item.isNote()) {
+        const note = this.formatNoteItem(item);
+        if (note) rows.set(note.id, { ...note, sourceItemKey: source });
+      } else if (item.isAttachment() && item.isPDFAttachment()) {
+        for (const child of item.getAnnotations()) {
+          if (child.deleted || child.libraryID !== library) continue;
+          const ann = this.formatAnnotationItem(child, item.key);
+          if (ann) rows.set(ann.id, { ...ann, sourceItemKey: source });
+        }
+      }
+    };
+    for (const key of new Set(keys)) {
+      const item = await Zotero.Items.getByLibraryAndKeyAsync(library, key);
+      if (!item || item.libraryID !== library || item.deleted || item.parentItem?.deleted ||
+          !(item.isRegularItem() || item.isNote() || item.isAttachment())) {
+        throw new Error("Unavailable item in strict scope");
+      }
+      visit(item, item.parentItem?.key || item.key);
+    }
+    const filtered = this.filterAnnotations([...rows.values()], params);
+    return params.q ? this.searchInAnnotations(filtered, params.q) : filtered;
+  }
+
   /**
    * 智能截断文本，保留完整句子
    */
   private smartTruncate(text: string, maxLength: number = 200): string {
-    if (!text || text.length <= maxLength) return text;
-    
-    const truncated = text.substring(0, maxLength);
-    // 寻找最后一个句号或换行
-    const lastPeriod = Math.max(
-      truncated.lastIndexOf('。'),
-      truncated.lastIndexOf('.'),
-      truncated.lastIndexOf('\n')
-    );
-    
-    // 如果找到合适的句子边界且不会截断太多内容
-    if (lastPeriod > maxLength * 0.6) {
-      return truncated.substring(0, lastPeriod + 1) + "...";
-    }
-    
-    return truncated + "...";
+    return safeTruncate(text, maxLength);
   }
 
   /**
@@ -252,12 +284,20 @@ export class AnnotationService {
         }
       }
 
-      // 按位置排序
+      // 按位置排序，使用原始 sortIndex 字符串与 id 保证分页确定性
       annotations.sort((a, b) => {
         if (a.page !== b.page) {
           return (a.page || 0) - (b.page || 0);
         }
-        return (a.sortIndex || 0) - (b.sortIndex || 0);
+        const sa = a.rawSortIndex ?? '';
+        const sb = b.rawSortIndex ?? '';
+        if (sa !== sb) {
+          return sa < sb ? -1 : 1;
+        }
+        if ((a.sortIndex || 0) !== (b.sortIndex || 0)) {
+          return (a.sortIndex || 0) - (b.sortIndex || 0);
+        }
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
       });
 
       ztoolkit.log(
@@ -383,7 +423,10 @@ export class AnnotationService {
 
       // 分页 - 为preview模式使用更小的默认值
       const defaultLimit = detailed ? "50" : "20"; // preview模式默认20条，详细模式50条
-      const limit = Math.min(parseInt(params.limit || defaultLimit, 10), detailed ? 200 : 100);
+      const maxCap = typeof params.internalMaxLimit === "number" && params.internalMaxLimit > 0
+        ? Math.min(params.internalMaxLimit, 10100)
+        : detailed ? 200 : 100;
+      const limit = Math.min(parseInt(params.limit || defaultLimit, 10), maxCap);
       const offset = parseInt(params.offset || "0", 10);
       const totalCount = filteredAnnotations.length;
       const paginatedResults = filteredAnnotations.slice(
@@ -481,10 +524,6 @@ export class AnnotationService {
       const annotationPageLabel = item.annotationPageLabel;
       const annotationSortIndex = item.annotationSortIndex;
 
-      if (!annotationText.trim() && !annotationComment.trim()) {
-        return null;
-      }
-
       // 映射注释类型
       let type: AnnotationContent["type"] = "annotation";
       switch (annotationType) {
@@ -520,9 +559,11 @@ export class AnnotationService {
         page: annotationPageLabel
           ? parseInt(annotationPageLabel, 10)
           : undefined,
+        pageLabel: annotationPageLabel ?? "",
         sortIndex: annotationSortIndex !== undefined
           ? parseInt(annotationSortIndex, 10) || 0
           : undefined,
+        rawSortIndex: typeof annotationSortIndex === 'string' ? annotationSortIndex : undefined,
       };
     } catch (error) {
       ztoolkit.log(
@@ -664,30 +705,13 @@ export class AnnotationService {
     try {
       ztoolkit.log(`[AnnotationService] Getting annotation by ID: ${annotationId}`);
       
-      // 尝试从笔记中查找
-      const notes = await this.getAllNotes(undefined, libraryID);
-      const note = notes.find(n => n.id === annotationId);
-      if (note) {
-        return note;
-      }
-
-      // 从所有PDF注释中查找
-      const allItems = await Zotero.Items.getAll(libraryID);
-      for (const item of allItems.slice(0, 100)) { // 限制搜索范围避免性能问题
-        if (item.isRegularItem() && !item.isNote() && !item.isAttachment()) {
-          try {
-            const annotations = await this.getPDFAnnotations(item.key, libraryID);
-            const annotation = annotations.find(a => a.id === annotationId);
-            if (annotation) {
-              return annotation;
-            }
-          } catch (e) {
-            // 忽略单个文献的错误
-          }
-        }
-      }
-
-      return null;
+      const item = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, annotationId);
+      if (!item || item.deleted || item.parentItem?.deleted) return null;
+      if (item.isNote()) return this.formatNoteItem(item);
+      if (!item.isAnnotation()) return null;
+      const attachment = item.parentItem;
+      if (!attachment || attachment.parentItem?.deleted) return null;
+      return this.formatAnnotationItem(item, attachment.key);
     } catch (error) {
       ztoolkit.log(`[AnnotationService] Error getting annotation by ID: ${error}`, "error");
       throw error;

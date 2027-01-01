@@ -11,6 +11,9 @@
 
 import { AnnotationService } from './annotationService';
 import { MCPSettingsService } from './mcpSettingsService';
+import { safeTruncate } from './textFormatter';
+import { formatItemBrief } from './itemFormatter';
+import { resolveAnnotationHit, resolveNoteHit } from './hitTargetResolver';
 
 declare let Zotero: any;
 declare let ztoolkit: ZToolkit;
@@ -31,15 +34,21 @@ export interface AnnotationResult {
   id: string;
   type: 'note' | 'highlight' | 'annotation' | 'ink' | 'text' | 'image';
   content: string;
+  text?: string;
+  comment?: string;
+  truncated?: boolean;
+  lengthUnit?: 'utf16';
   color?: string;        // Annotation color (hex code like '#ffd400')
   colorName?: string;    // Human-readable color name
   tags?: string[];       // Tags attached to this annotation
   importance?: number;
   keywords?: string[];
   page?: number;
+  pageLabel?: string;
   dateModified: string;
   itemKey: string;
   parentKey?: string;
+  sourceItemKey?: string;
 }
 
 export interface SmartAnnotationResponse {
@@ -52,6 +61,8 @@ export interface SmartAnnotationResponse {
     extractedAt: string;
     userSettings: any;
     processingTime: string;
+    lengthUnit?: 'utf16';
+    truncated?: boolean;
     pagination?: {
       total: number;          // 总结果数
       offset: number;         // 当前偏移量
@@ -66,7 +77,55 @@ export interface SmartAnnotationResponse {
       skippedCount?: number;  // 跳过的数量（压缩时）
     };
   };
-  data: AnnotationResult[];
+  data: any[];
+  resultMode?: string;
+  mapping?: Record<string, any>;
+}
+
+function parseAnnotationTargetPagination(options: any): {
+  limit: number | undefined;
+  offset: number | undefined;
+} {
+  let limit: number | undefined;
+  const rawLimit = options?.limit;
+  if (rawLimit !== undefined) {
+    if (
+      typeof rawLimit === "number" &&
+      Number.isSafeInteger(rawLimit) &&
+      rawLimit >= 0
+    ) {
+      limit = rawLimit;
+    } else if (typeof rawLimit === "string" && /^\d+$/.test(rawLimit)) {
+      const parsed = Number(rawLimit);
+      if (!Number.isSafeInteger(parsed)) {
+        throw new Error("limit must be a non-negative integer");
+      }
+      limit = parsed;
+    } else {
+      throw new Error("limit must be a non-negative integer");
+    }
+  }
+
+  let offset: number | undefined;
+  const rawOffset = options?.offset;
+  if (rawOffset !== undefined) {
+    if (
+      typeof rawOffset === "number" &&
+      Number.isSafeInteger(rawOffset) &&
+      rawOffset >= 0
+    ) {
+      offset = rawOffset;
+    } else if (typeof rawOffset === "string" && /^\d+$/.test(rawOffset)) {
+      const parsed = Number(rawOffset);
+      if (!Number.isSafeInteger(parsed)) {
+        throw new Error("offset must be a non-negative integer");
+      }
+      offset = parsed;
+    } else {
+      throw new Error("offset must be a non-negative integer");
+    }
+  }
+  return { limit, offset };
 }
 
 export class SmartAnnotationExtractor {
@@ -141,6 +200,7 @@ export class SmartAnnotationExtractor {
     colors?: string[];      // Filter by colors (e.g., ['#ffd400', 'yellow'])
     tags?: string[];        // Filter by tags
     maxTokens?: number;
+    mode?: string;
     outputMode?: string;
     limit?: number;
     offset?: number;
@@ -152,16 +212,19 @@ export class SmartAnnotationExtractor {
 
       // Read user settings for defaults
       const effectiveSettings = MCPSettingsService.getEffectiveSettings();
+      const effectiveMode = params.mode || params.outputMode || MCPSettingsService.get('content.mode');
+      const modeInfo = MCPSettingsService.getModesInfo().available[effectiveMode === 'full' ? 'complete' : effectiveMode];
+      const completeLimit = modeInfo?.maxAnnotationsPerRequest || effectiveSettings.maxAnnotationsPerRequest;
       
       const options: SmartAnnotationOptions = {
         libraryID: params.libraryID,
         maxTokens: params.maxTokens || effectiveSettings.maxTokens,
-        outputMode: params.outputMode || MCPSettingsService.get('content.mode'),
+        outputMode: effectiveMode,
         types: params.types || ['note', 'highlight', 'annotation'],
         colors: params.colors,  // Color filter (hex codes or names)
         tags: params.tags,      // Tag filter
-        limit: params.limit || (MCPSettingsService.get('content.mode') === 'complete' ? effectiveSettings.maxAnnotationsPerRequest : 20),
-        offset: params.offset || 0
+        limit: params.limit ?? (effectiveMode === 'complete' || effectiveMode === 'full' ? completeLimit : 20),
+        offset: params.offset ?? 0
       };
 
       ztoolkit.log(`[SmartAnnotationExtractor] Using settings - maxTokens: ${options.maxTokens}, mode: ${options.outputMode}`);
@@ -223,9 +286,12 @@ export class SmartAnnotationExtractor {
       const processingTime = `${Date.now() - startTime}ms`;
       ztoolkit.log(`[SmartAnnotationExtractor] Completed in ${processingTime}, processed ${processed.includedCount} of ${totalCount} annotations (paginated: ${paginatedAnnotations.length})`);
 
-      // Calculate pagination info
-      const hasMore = options.outputMode !== 'full' && (options.offset! + options.limit!) < totalCount;
-      const nextOffset = hasMore ? options.offset! + options.limit! : undefined;
+      // Calculate pagination info: advance cursor by actually returned items
+      // when budget compression stops early so callers never lose skipped rows.
+      const consumed = processed.mode === 'smart_compressed' ? processed.includedCount : paginatedAnnotations.length;
+      const nextCursor = options.offset! + consumed;
+      const hasMore = options.outputMode !== 'full' && nextCursor < totalCount;
+      const nextOffset = hasMore ? nextCursor : undefined;
 
       return {
         ...processed,
@@ -236,6 +302,8 @@ export class SmartAnnotationExtractor {
             outputMode: options.outputMode
           },
           processingTime,
+          lengthUnit: 'utf16',
+          truncated: processed.data.some(d => d.truncated) || consumed < paginatedAnnotations.length,
           pagination: {
             total: totalCount,
             offset: options.offset!,
@@ -264,83 +332,102 @@ export class SmartAnnotationExtractor {
   async searchAnnotations(query: string, options: {
     libraryID?: number;
     itemKeys?: string[];
+    itemScope?: 'legacy' | 'strict';
     types?: string[];
     colors?: string[];      // Filter by colors
     tags?: string[];        // Filter by tags
     maxTokens?: number;
+    mode?: string;
     outputMode?: string;
     minRelevance?: number;
     limit?: number;
     offset?: number;
+    resultMode?: string;
   } = {}): Promise<SmartAnnotationResponse> {
     const startTime = Date.now();
 
     try {
+      const resultMode = options.resultMode === undefined ? "annotations" : options.resultMode;
+      if (resultMode !== "annotations" && resultMode !== "targets") {
+        throw new Error('Invalid resultMode: expected "annotations" or "targets"');
+      }
+      const targetPagination =
+        resultMode === "targets"
+          ? parseAnnotationTargetPagination(options)
+          : null;
       ztoolkit.log(`[SmartAnnotationExtractor] searchAnnotations called: "${query || '(filter only)'}"`);
 
       const effectiveSettings = MCPSettingsService.getEffectiveSettings();
+      const effectiveMode = options.mode || options.outputMode || MCPSettingsService.get('content.mode');
+      const modeInfo = MCPSettingsService.getModesInfo().available[effectiveMode === 'full' ? 'complete' : effectiveMode];
+      const completeLimit = modeInfo?.maxAnnotationsPerRequest || effectiveSettings.maxAnnotationsPerRequest;
       const hasQuery = query && query.trim().length > 0;
 
       const searchOptions: SmartAnnotationOptions = {
         libraryID: options.libraryID,
         maxTokens: options.maxTokens || effectiveSettings.maxTokens,
-        outputMode: options.outputMode || MCPSettingsService.get('content.mode'),
+        outputMode: effectiveMode,
         types: options.types || ['note', 'highlight', 'annotation'],
         colors: options.colors,  // Color filter
         tags: options.tags,      // Tag filter
         minRelevance: hasQuery ? (options.minRelevance || 0.1) : 0, // No relevance filter when no query
-        limit: options.limit || (MCPSettingsService.get('content.mode') === 'complete' ? effectiveSettings.maxAnnotationsPerRequest : 15),
-        offset: options.offset || 0
+        limit:
+          targetPagination?.limit !== undefined
+            ? targetPagination.limit
+            : options.limit ?? (effectiveMode === 'complete' || effectiveMode === 'full' ? completeLimit : 15),
+        offset:
+          targetPagination?.offset !== undefined
+            ? targetPagination.offset
+            : options.offset ?? 0
       };
 
       let annotations: any[] = [];
 
-      if (hasQuery) {
-        // Search using AnnotationService with query
+      if (options.itemScope !== undefined && options.itemScope !== 'legacy' && options.itemScope !== 'strict') {
+        throw new Error("Invalid itemScope");
+      }
+      const strict = options.itemScope === 'strict';
+      if (strict) {
+        for (const filters of [options.types, options.colors, options.tags]) {
+          if (filters !== undefined && (!Array.isArray(filters) || filters.some(s => typeof s !== 'string' || !s.trim()))) {
+            throw new Error("Strict scope requires arrays of non-empty filter strings");
+          }
+        }
+        if (!hasQuery && !options.colors?.length && !options.tags?.length) {
+          throw new Error("Strict scope requires q, colors or tags");
+        }
+        annotations = await this.annotationService.searchWithinItems(options.itemKeys, {
+          libraryID: searchOptions.libraryID,
+          type: searchOptions.types,
+          q: hasQuery ? query : undefined,
+        });
+      } else if (hasQuery) {
+        // Fetch matching annotations in a single pass (up to the 10,000 cap) to avoid O(M^2/B) rescans
         const searchParams = {
           libraryID: searchOptions.libraryID,
           q: query,
-          itemKey: options.itemKeys?.[0], // For now, use first itemKey if provided
+          itemKey: options.itemKeys?.[0],
           type: searchOptions.types,
-          detailed: false, // We'll handle detail level ourselves
-          limit: '100', // Get more results to score and filter
-          offset: '0'
+          detailed: true,
+          limit: "10100",
+          internalMaxLimit: 10100,
+          offset: "0"
         };
-
         const searchResult = await this.annotationService.searchAnnotations(searchParams);
         annotations = searchResult.results || [];
       } else {
-        // No query - get ALL annotations for filtering by colors/tags
-        // Paginate through all results to ensure complete coverage
-        const batchSize = 100;
-        let currentOffset = 0;
-        let hasMore = true;
-
+        // No query - fetch all annotations in one pass for color/tag filtering (up to the 10,000 cap)
         ztoolkit.log(`[SmartAnnotationExtractor] Fetching all annotations for color/tag filtering...`);
-
-        while (hasMore) {
-          const allParams = {
-            libraryID: searchOptions.libraryID,
-            type: searchOptions.types,
-            detailed: false,
-            limit: String(batchSize),
-            offset: String(currentOffset)
-          };
-          const batchResult = await this.annotationService.searchAnnotations(allParams);
-          const batchAnnotations = batchResult.results || [];
-          annotations.push(...batchAnnotations);
-
-          // Check if there are more results
-          hasMore = batchResult.pagination?.hasMore || false;
-          currentOffset += batchSize;
-
-          // Safety limit to prevent infinite loops
-          if (currentOffset > 10000) {
-            ztoolkit.log(`[SmartAnnotationExtractor] Reached safety limit of 10000 annotations`);
-            break;
-          }
-        }
-
+        const allParams = {
+          libraryID: searchOptions.libraryID,
+          type: searchOptions.types,
+          detailed: true,
+          limit: "10100",
+          internalMaxLimit: 10100,
+          offset: "0"
+        };
+        const batchResult = await this.annotationService.searchAnnotations(allParams);
+        annotations = batchResult.results || [];
         ztoolkit.log(`[SmartAnnotationExtractor] Fetched total ${annotations.length} annotations for filtering`);
       }
 
@@ -385,11 +472,21 @@ export class SmartAnnotationExtractor {
         });
       }
 
+      if (resultMode === "targets") {
+        return await this.searchAnnotationTargets(
+          scoredAnnotations,
+          searchOptions,
+          startTime,
+        );
+      }
+
       // Sort by combined relevance and importance
       scoredAnnotations.sort((a, b) => {
         const scoreA = (a.relevance * 0.7) + (a.importance * 0.3);
         const scoreB = (b.relevance * 0.7) + (b.importance * 0.3);
-        return scoreB - scoreA;
+        const byScore = scoreB - scoreA;
+        if (!strict || byScore) return byScore;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
       });
 
       // Apply pagination (skip for full mode)
@@ -410,9 +507,11 @@ export class SmartAnnotationExtractor {
       const processingTime = `${Date.now() - startTime}ms`;
       ztoolkit.log(`[SmartAnnotationExtractor] Search completed in ${processingTime}, found ${processed.includedCount} relevant results of ${totalCount} total (paginated: ${paginatedAnnotations.length})`);
 
-      // Calculate pagination info
-      const hasMore = searchOptions.outputMode !== 'full' && (searchOptions.offset! + searchOptions.limit!) < totalCount;
-      const nextOffset = hasMore ? searchOptions.offset! + searchOptions.limit! : undefined;
+      // Calculate pagination info (advance cursor by returned items if budget stopped early)
+      const consumed = processed.mode === 'smart_compressed' ? processed.includedCount : paginatedAnnotations.length;
+      const nextCursor = searchOptions.offset! + consumed;
+      const hasMore = searchOptions.outputMode !== 'full' && nextCursor < totalCount;
+      const nextOffset = hasMore ? nextCursor : undefined;
 
       return {
         ...processed,
@@ -424,6 +523,8 @@ export class SmartAnnotationExtractor {
             minRelevance: searchOptions.minRelevance
           },
           processingTime,
+          lengthUnit: 'utf16',
+          truncated: processed.data.some(d => d.truncated) || consumed < paginatedAnnotations.length,
           pagination: {
             total: totalCount,
             offset: searchOptions.offset!,
@@ -494,6 +595,237 @@ export class SmartAnnotationExtractor {
   }
 
   /**
+   * Explicit target-level aggregation view for search_annotations.
+   * Sources are fully mapped and validated before aggregation, sorting and pagination.
+   */
+  private async searchAnnotationTargets(
+    annotations: any[],
+    options: SmartAnnotationOptions,
+    startTime: number,
+  ): Promise<SmartAnnotationResponse> {
+    const libraryID = options.libraryID ?? Zotero.Libraries.userLibraryID;
+    const mapping: Record<string, any> = {
+      mode: "target",
+      sourceHits: 0,
+      uniqueSources: 0,
+      duplicateSources: 0,
+      targetsMatched: 0,
+      targetsReturned: 0,
+      bySourceType: { attachment: 0, note: 0, annotation: 0 },
+    };
+    const seenSources = new Map<string, string>();
+    const targetGroups = new Map<
+      string,
+      {
+        target: any;
+        targetID: number;
+        targetKey: string;
+        sources: Array<{ row: any; resolved: any }>;
+        score: number;
+      }
+    >();
+    for (const row of annotations) {
+      const isNote = row.type === "note";
+      const sourceKey = row.id || row.itemKey;
+      if (typeof sourceKey !== "string" || sourceKey.length === 0) {
+        throw new Error("Unable to determine annotation source identity");
+      }
+      if (row.itemKey !== undefined && row.itemKey !== sourceKey) {
+        throw new Error("Conflicting annotation source identity");
+      }
+      const itemsApi = (Zotero as any).Items;
+      if (typeof itemsApi?.getByLibraryAndKeyAsync !== "function") {
+        throw new Error("Unable to load annotation source");
+      }
+      let item: any;
+      try {
+        item = await itemsApi.getByLibraryAndKeyAsync(libraryID, sourceKey);
+      } catch {
+        throw new Error("Unable to load annotation source");
+      }
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error("Annotation source not found");
+      }
+      let loadedKey: any;
+      try {
+        loadedKey = item.key;
+      } catch {
+        throw new Error("Unable to determine annotation source identity");
+      }
+      if (loadedKey !== sourceKey) {
+        throw new Error("Conflicting annotation source identity");
+      }
+      const resolved = isNote
+        ? await resolveNoteHit(item, libraryID)
+        : await resolveAnnotationHit(item, libraryID);
+      if (!resolved) continue;
+      const rowParent =
+        row.parentKey === undefined || row.parentKey === null || row.parentKey === ""
+          ? undefined
+          : row.parentKey;
+      const resolvedParent = resolved.directParentKey ?? undefined;
+      if (rowParent !== resolvedParent) {
+        throw new Error("Annotation source identity mismatch");
+      }
+      if (
+        row.sourceItemKey !== undefined &&
+        row.sourceItemKey !== null &&
+        row.sourceItemKey !== ""
+      ) {
+        if (
+          typeof row.sourceItemKey !== "string" ||
+          row.sourceItemKey !== resolved.targetKey
+        ) {
+          throw new Error("Annotation source identity mismatch");
+        }
+      }
+      mapping.sourceHits++;
+      const kind = isNote ? "note" : "annotation";
+      const sourceIdentity = kind + ":" + libraryID + ":" + resolved.sourceKey;
+      const targetIdentity = resolved.targetID + ":" + resolved.targetKey;
+      const previous = seenSources.get(sourceIdentity);
+      if (previous !== undefined) {
+        if (previous !== targetIdentity) {
+          throw new Error("Conflicting target mapping for source item");
+        }
+        mapping.duplicateSources++;
+        continue;
+      }
+      seenSources.set(sourceIdentity, targetIdentity);
+      mapping.uniqueSources++;
+      mapping.bySourceType[kind]++;
+      const groupKey = libraryID + ":" + resolved.targetKey;
+      let group = targetGroups.get(groupKey);
+      if (!group) {
+        group = {
+          target: resolved.target,
+          targetID: resolved.targetID,
+          targetKey: resolved.targetKey,
+          sources: [],
+          score: -Infinity,
+        };
+        targetGroups.set(groupKey, group);
+      } else if (group.targetID !== resolved.targetID) {
+        throw new Error("Target item identity conflict");
+      }
+      const rowScore =
+        (Number(row.relevance) || 0) * 0.7 +
+        (Number(row.importance) || 0) * 0.3;
+      if (rowScore > group.score) group.score = rowScore;
+      group.sources.push({ row, resolved });
+    }
+    mapping.targetsMatched = targetGroups.size;
+    const groups = [...targetGroups.values()];
+    groups.sort((left, right) =>
+      left.targetKey < right.targetKey
+        ? -1
+        : left.targetKey > right.targetKey
+          ? 1
+          : 0,
+    );
+    for (const group of groups) {
+      group.sources.sort((left, right) => {
+        const lk = String(left.row.id || "");
+        const rk = String(right.row.id || "");
+        return lk < rk ? -1 : lk > rk ? 1 : 0;
+      });
+    }
+    const total = groups.length;
+    const offset = options.offset ?? 0;
+    const limit = options.limit ?? 15;
+    const page =
+      options.outputMode === "full"
+        ? groups
+        : groups.slice(offset, offset + limit);
+    const formatMode =
+      options.outputMode === "preview" || options.outputMode === "minimal"
+        ? options.outputMode
+        : "full";
+    const data = page.map((group) => {
+      let brief: Record<string, any>;
+      try {
+        brief = formatItemBrief(group.target);
+      } catch {
+        throw new Error("Unable to format target item");
+      }
+      const sources = group.sources.map(({ row, resolved }) => {
+        const direct = resolved.directParentKey ?? undefined;
+        const formatted = this.formatAnnotation(
+          { ...row, parentKey: direct, sourceItemKey: resolved.targetKey },
+          formatMode,
+        );
+        return {
+          ...formatted,
+          id: row.id,
+          itemKey: row.itemKey ?? row.id,
+          sourceItemKey: resolved.targetKey,
+          targetKey: resolved.targetKey,
+          ...(direct !== undefined ? { parentKey: direct } : {}),
+        };
+      });
+      const sourceCounts = { attachment: 0, note: 0, annotation: 0 };
+      for (const entry of group.sources) {
+        if (entry.resolved.kind === "annotation") sourceCounts.annotation++;
+        else if (entry.resolved.kind === "note") sourceCounts.note++;
+        else sourceCounts.attachment++;
+      }
+      return {
+        key: brief.key,
+        ...(brief.itemTypeReason
+          ? { itemTypeReason: brief.itemTypeReason }
+          : {}),
+        itemType: brief.itemType,
+        title: brief.title,
+        creators: brief.creators,
+        date: brief.date,
+        targetKey: group.targetKey,
+        targetLibraryID: libraryID,
+        sourceCount: sources.length,
+        sourceCounts,
+        sources,
+      };
+    });
+    const returned = data.length;
+    const nextOffset = offset + returned;
+    const hasMore = options.outputMode !== "full" && nextOffset < total;
+    mapping.targetsReturned = total;
+    const estimatedTokens = this.estimateTokens(
+      data.flatMap((entry: any) => entry.sources),
+    );
+    return {
+      mode: formatMode,
+      includedCount: returned,
+      estimatedTokens,
+      resultMode: "targets",
+      mapping,
+      data,
+      metadata: {
+        extractedAt: new Date().toISOString(),
+        userSettings: {
+          maxTokens: options.maxTokens,
+          outputMode: options.outputMode,
+          minRelevance: options.minRelevance,
+        },
+        processingTime: `${Date.now() - startTime}ms`,
+        lengthUnit: "utf16",
+        truncated: false,
+        pagination: {
+          total,
+          offset,
+          limit,
+          hasMore,
+          ...(hasMore ? { nextOffset } : {}),
+        },
+        stats: {
+          foundCount: annotations.length,
+          filteredCount: total,
+          returnedCount: returned,
+        },
+      },
+    };
+  }
+
+  /**
    * Smart content processing and compression
    */
   private async processAnnotations(annotations: any[], options: SmartAnnotationOptions): Promise<SmartAnnotationResponse> {
@@ -525,16 +857,17 @@ export class SmartAnnotationExtractor {
       importance: this.calculateImportance(ann)
     }));
 
-    // Estimate tokens for all content
-    const fullTokens = this.estimateTokens(scoredAnnotations);
-
-    // If within budget or mode is 'full', return all
-    if (fullTokens <= options.maxTokens! || options.outputMode === 'full') {
-      const processedAnnotations = scoredAnnotations.map(ann => this.formatAnnotation(ann, 'full'));
+    // The public complete mode preserves the requested page. Only legacy
+    // outputMode=full bypasses pagination in getAnnotations/searchAnnotations.
+    const mode = options.outputMode === 'preview' || options.outputMode === 'minimal'
+      ? options.outputMode : 'full';
+    const processedAnnotations = scoredAnnotations.map(ann => this.formatAnnotation(ann, mode));
+    const tokens = this.estimateTokens(processedAnnotations);
+    if (tokens <= options.maxTokens! || options.outputMode === 'full' || options.outputMode === 'complete') {
       return {
-        mode: fullTokens <= options.maxTokens! ? 'full_within_budget' : 'full_forced',
+        mode: mode !== 'full' ? mode : tokens <= options.maxTokens! ? 'full_within_budget' : 'full_forced',
         includedCount: processedAnnotations.length,
-        estimatedTokens: fullTokens,
+        estimatedTokens: tokens,
         data: processedAnnotations,
         metadata: {
           extractedAt: new Date().toISOString(),
@@ -557,23 +890,21 @@ export class SmartAnnotationExtractor {
   }
 
   /**
-   * Smart compression algorithm
+   * Smart compression algorithm (preserves page order for lossless pagination)
    */
   private smartCompress(annotations: any[], maxTokens: number, outputMode: string): SmartAnnotationResponse {
-    // Sort by importance (descending)
-    const sortedAnnotations = [...annotations].sort((a, b) => b.importance - a.importance);
-
     const result: AnnotationResult[] = [];
     let tokenBudget = maxTokens;
-    let skipped = 0;
 
-    for (const annotation of sortedAnnotations) {
-      // Determine processing mode based on remaining budget and annotation importance
+    for (const annotation of annotations) {
       let processMode = this.selectProcessingMode(tokenBudget, annotation.importance, outputMode);
-      
+
       if (processMode === 'skip') {
-        skipped++;
-        continue;
+        if (result.length === 0) {
+          processMode = 'minimal';
+        } else {
+          break;
+        }
       }
 
       const processed = this.formatAnnotation(annotation, processMode);
@@ -582,18 +913,16 @@ export class SmartAnnotationExtractor {
       if (estimatedTokens <= tokenBudget) {
         result.push(processed);
         tokenBudget -= estimatedTokens;
-      } else if (tokenBudget > 100) { // Try minimal if we have some budget left
+      } else {
         const minimal = this.formatAnnotation(annotation, 'minimal');
         const minimalTokens = this.estimateTokens([minimal]);
-        
-        if (minimalTokens <= tokenBudget) {
+        if (minimalTokens <= tokenBudget || result.length === 0) {
           result.push(minimal);
-          tokenBudget -= minimalTokens;
+          tokenBudget = Math.max(0, tokenBudget - minimalTokens);
+          if (tokenBudget === 0) break;
         } else {
-          skipped++;
+          break;
         }
-      } else {
-        skipped++;
       }
     }
 
@@ -664,7 +993,8 @@ export class SmartAnnotationExtractor {
     let score = 0;
 
     // Exact match in content
-    if (annotation.content?.toLowerCase().includes(lowerQuery)) {
+    if (annotation.content?.toLowerCase().includes(lowerQuery) ||
+        annotation.text?.toLowerCase().includes(lowerQuery)) {
       score += 0.6;
     }
 
@@ -675,7 +1005,8 @@ export class SmartAnnotationExtractor {
 
     // Word-based matching
     const queryWords = lowerQuery.split(/\s+/).filter(w => w.length > 1);
-    const contentWords = (annotation.content + ' ' + (annotation.comment || '')).toLowerCase().split(/\s+/);
+    const contentWords = [annotation.content, annotation.text, annotation.comment]
+      .join(' ').toLowerCase().split(/\s+/).filter(Boolean);
     
     const matches = queryWords.filter(qw => 
       contentWords.some(cw => cw.includes(qw) || qw.includes(cw))
@@ -696,7 +1027,7 @@ export class SmartAnnotationExtractor {
     if (userMode === 'full') return 'full';
     
     // For smart and preview modes, adapt based on budget and importance
-    if (availableTokens > 500 && importance > 0.6) return 'full';
+    if (userMode !== 'preview' && availableTokens > 500 && importance > 0.6) return 'full';
     if (availableTokens > 200 && importance > 0.3) return 'preview';
     if (availableTokens > 80) return 'minimal';
     
@@ -716,9 +1047,27 @@ export class SmartAnnotationExtractor {
       tags: annotation.tags || [],
       itemKey: annotation.itemKey,
       parentKey: annotation.parentKey,
+      ...(annotation.sourceItemKey ? { sourceItemKey: annotation.sourceItemKey } : {}),
       page: annotation.page,
-      dateModified: annotation.dateModified
+      pageLabel: annotation.pageLabel,
+      dateModified: annotation.dateModified,
+      lengthUnit: 'utf16',
+      truncated: false,
     };
+
+    // Preserve the legacy comment-first content field. Clients can access
+    // either source verbatim without parsing a combined display string.
+    const limit = mode === 'minimal' ? 50 : mode === 'preview' ? 150 : undefined;
+    for (const field of ['text', 'comment'] as const) {
+      const value = annotation[field];
+      if (typeof value === 'string') {
+        base[field] = limit ? this.smartTruncate(value, limit) : value;
+      }
+    }
+    if (limit) {
+      base.truncated = base.text !== annotation.text || base.comment !== annotation.comment ||
+        (annotation.content || '').length > limit;
+    }
 
     switch (mode) {
       case 'minimal':
@@ -753,23 +1102,10 @@ export class SmartAnnotationExtractor {
   }
 
   /**
-   * Smart truncation that preserves sentence boundaries
+   * Smart truncation that preserves sentence boundaries and surrogate pairs
    */
   private smartTruncate(text: string, maxLength: number): string {
-    if (!text || text.length <= maxLength) return text;
-    
-    const truncated = text.substring(0, maxLength);
-    const lastSentence = Math.max(
-      truncated.lastIndexOf('。'),
-      truncated.lastIndexOf('.'),
-      truncated.lastIndexOf('\n')
-    );
-    
-    if (lastSentence > maxLength * 0.6) {
-      return truncated.substring(0, lastSentence + 1) + '...';
-    }
-    
-    return truncated + '...';
+    return safeTruncate(text, maxLength);
   }
 
   /**

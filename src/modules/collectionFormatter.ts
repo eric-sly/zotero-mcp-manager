@@ -2,28 +2,49 @@ import { formatItem, formatItems } from "./itemFormatter";
 
 declare let Zotero: any;
 
+function resolveCollectionHierarchy(
+  collection: Zotero.Collection,
+  cache?: Map<string, Zotero.Collection | null>,
+): { path: string; depth: number } {
+  const pathParts: string[] = [];
+  const visited = new Set<string>();
+  let current: Zotero.Collection | null = collection;
+
+  while (current) {
+    const visitKey = `${current.libraryID}:${current.key}`;
+    if (visited.has(visitKey)) break;
+    visited.add(visitKey);
+    pathParts.unshift(current.name);
+    if (current.parentKey) {
+      const parentCacheKey: string = `${current.libraryID}:${current.parentKey}`;
+      if (cache && cache.has(parentCacheKey)) {
+        current = cache.get(parentCacheKey) ?? null;
+      } else {
+        const fetched: any = Zotero.Collections.getByLibraryAndKey(
+          current.libraryID,
+          current.parentKey
+        ) ?? null;
+        if (cache) cache.set(parentCacheKey, fetched);
+        current = fetched;
+      }
+    } else {
+      current = null;
+    }
+  }
+
+  return {
+    path: pathParts.join(" > "),
+    depth: Math.max(0, pathParts.length - 1),
+  };
+}
+
 /**
  * Get the full hierarchical path of a collection
  * @param collection - The Zotero.Collection object
  * @returns Full path like "Parent > Child > Grandchild"
  */
 export function getCollectionPath(collection: Zotero.Collection): string {
-  const pathParts: string[] = [];
-  let current: Zotero.Collection | null = collection;
-
-  while (current) {
-    pathParts.unshift(current.name);
-    if (current.parentKey) {
-      current = Zotero.Collections.getByLibraryAndKey(
-        current.libraryID,
-        current.parentKey
-      );
-    } else {
-      current = null;
-    }
-  }
-
-  return pathParts.join(" > ");
+  return resolveCollectionHierarchy(collection).path;
 }
 
 /**
@@ -32,18 +53,7 @@ export function getCollectionPath(collection: Zotero.Collection): string {
  * @returns Depth level (0 for root, 1 for first-level child, etc.)
  */
 export function getCollectionDepth(collection: Zotero.Collection): number {
-  let depth = 0;
-  let current: Zotero.Collection | null = collection;
-
-  while (current && current.parentKey) {
-    depth++;
-    current = Zotero.Collections.getByLibraryAndKey(
-      current.libraryID,
-      current.parentKey
-    );
-  }
-
-  return depth;
+  return resolveCollectionHierarchy(collection).depth;
 }
 
 /**
@@ -55,13 +65,14 @@ export function formatCollection(collection: Zotero.Collection) {
   if (!collection) {
     return null;
   }
+  const { path, depth } = resolveCollectionHierarchy(collection);
   return {
     key: collection.key,
     version: collection.version,
     libraryID: collection.libraryID,
     name: collection.name,
-    path: getCollectionPath(collection),
-    depth: getCollectionDepth(collection),
+    path,
+    depth,
     parentCollection: collection.parentKey,
     relations: collection.getRelations(),
   };
@@ -72,15 +83,19 @@ export function formatCollection(collection: Zotero.Collection) {
  * @param collection - The Zotero.Collection object.
  * @returns A formatted brief collection object with full path.
  */
-export function formatCollectionBrief(collection: Zotero.Collection) {
+export function formatCollectionBrief(
+  collection: Zotero.Collection,
+  cache?: Map<string, Zotero.Collection | null>,
+) {
   if (!collection) {
     return null;
   }
+  const { path, depth } = resolveCollectionHierarchy(collection, cache);
   return {
     key: collection.key,
     name: collection.name,
-    path: getCollectionPath(collection),
-    depth: getCollectionDepth(collection),
+    path,
+    depth,
     parentCollection: collection.parentKey,
   };
 }
@@ -91,7 +106,11 @@ export function formatCollectionBrief(collection: Zotero.Collection) {
  * @returns An array of formatted collection objects.
  */
 export function formatCollectionList(collections: Zotero.Collection[]) {
-  return collections.map(formatCollectionBrief);
+  const cache = new Map<string, Zotero.Collection | null>();
+  for (const c of collections) {
+    if (c && c.key) cache.set(`${c.libraryID}:${c.key}`, c);
+  }
+  return collections.map((c) => formatCollectionBrief(c, cache));
 }
 
 /**

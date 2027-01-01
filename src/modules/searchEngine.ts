@@ -1,4 +1,15 @@
+import { createFulltextMatcher } from "./fulltextMatcher";
 import { formatItem, formatItemBrief } from "./itemFormatter";
+import {
+  resolveAttachmentHit,
+  resolveNoteHit,
+  HIT_TARGET_ERRORS,
+} from "./hitTargetResolver";
+import {
+  getItemCollections,
+  loadValidatedAttachment,
+  readItemTimestampStrict,
+} from "./conditionSearch";
 
 declare let ztoolkit: ZToolkit;
 
@@ -35,6 +46,7 @@ interface SearchParams {
   libraryID?: number; // 添加库ID参数
   includeAttachments?: string; // 是否包含附件
   includeNotes?: string; // 是否包含笔记
+  targetMode?: string; // "source" (default) or "target"
 
   // 全文搜索专用参数
   fulltext?: string; // 全文搜索内容
@@ -101,6 +113,7 @@ interface ScoredItem {
 // 定义支持的排序字段
 const SUPPORTED_SORT_FIELDS = [
   "date",
+  "year",
   "title",
   "creator",
   "dateAdded",
@@ -123,6 +136,8 @@ async function sortItemsWithYield(
     let key: string;
     if (sort === "creator") {
       key = item.getCreators().map((c) => c.lastName).join(", ").toLowerCase();
+    } else if (sort === "year") {
+      key = String(item.getField("date") || "").match(/\d{4}/)?.[0] || "";
     } else {
       key = String(item.getField(sort as any) || "").toLowerCase();
     }
@@ -138,9 +153,62 @@ async function sortItemsWithYield(
     const valB = sortKeyMap.get(b.id) || "";
     if (valA < valB) return direction === "asc" ? -1 : 1;
     if (valA > valB) return direction === "asc" ? 1 : -1;
-    return 0;
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
   });
 
+  return items;
+}
+
+function targetSortKey(item: any, sort: string): string | number {
+  if (sort === "creator") {
+    return item
+      .getCreators()
+      .map((c: any) => c.lastName)
+      .join(", ")
+      .toLowerCase();
+  }
+  if (sort === "year") {
+    return String(item.getField("date") || "").match(/\d{4}/)?.[0] || "";
+  }
+  if (sort === "dateAdded" || sort === "dateModified") {
+    return readItemTimestampStrict(
+      item,
+      sort,
+      'Unable to read sort field "' + sort + '" for a candidate item',
+    );
+  }
+  return String(item.getField(sort as any) || "").toLowerCase();
+}
+
+async function sortTargetItemsWithYield(
+  items: any[],
+  sort: string,
+  direction: string,
+): Promise<any[]> {
+  const sortKeyMap = new Map<number, string | number>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    sortKeyMap.set(item.id, targetSortKey(item, sort));
+    if (i > 0 && i % 200 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  }
+  items.sort((a, b) => {
+    const valA = sortKeyMap.get(a.id)!;
+    const valB = sortKeyMap.get(b.id)!;
+    if (valA !== valB) {
+      const cmp =
+        typeof valA === "number" && typeof valB === "number"
+          ? valA < valB
+            ? -1
+            : 1
+          : String(valA) < String(valB)
+            ? -1
+            : 1;
+      return direction === "asc" ? cmp : -cmp;
+    }
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+  });
   return items;
 }
 
@@ -337,155 +405,271 @@ function calculateRelevanceScore(
  * @param operator 操作符
  * @returns 匹配的项目ID列表
  */
+// 2.4.1 perf: note HTML -> plain text conversion is deterministic for unchanged note HTML.
+// Cache by exact raw HTML string so repeated full-text searches do not re-run the Gecko
+// parser over every note (and any edit invalidates naturally by string inequality).
+const NOTE_PLAIN_TEXT_CACHE = new Map<string, string>();
+const NOTE_PLAIN_TEXT_CACHE_MAX = 4000;
+function notePlainTextCached(note: any, parser: nsIParserUtils): string {
+  const raw = note.getNote();
+  if (typeof raw !== "string") {
+    return parser.convertToPlainText(raw, Components.interfaces.nsIDocumentEncoder.OutputRaw!, 0);
+  }
+  const cached = NOTE_PLAIN_TEXT_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+  const text = parser.convertToPlainText(raw, Components.interfaces.nsIDocumentEncoder.OutputRaw!, 0);
+  if (NOTE_PLAIN_TEXT_CACHE.size >= NOTE_PLAIN_TEXT_CACHE_MAX) NOTE_PLAIN_TEXT_CACHE.clear();
+  NOTE_PLAIN_TEXT_CACHE.set(raw, text);
+  return text;
+}
+
 async function performFulltextSearch(
   query: string,
   libraryID: number,
   mode: "attachment" | "note" | "both" = "both",
-  operator: "contains" | "exact" | "regex" = "contains"
-): Promise<{ itemIDs: number[], matchDetails: Map<number, any> }> {
-  const matchDetails = new Map<number, any>();
-  const itemIDSet = new Set<number>();
-
-  try {
-    if (mode === "attachment" || mode === "both") {
-      // 使用Zotero.Search搜索附件全文
-      const attachmentSearch = new Zotero.Search();
-      (attachmentSearch as any).libraryID = libraryID;
-
-      // 搜索附件内容
-      const searchOperator = operator === "exact" ? "is" : "contains";
-      attachmentSearch.addCondition("fulltextContent", searchOperator, query);
-      attachmentSearch.addCondition("itemType", "is", "attachment");
-
-      const attachmentIDs = await attachmentSearch.search();
-
-      for (let i = 0; i < attachmentIDs.length; i++) {
-        const attachmentID = attachmentIDs[i];
-        const attachment = Zotero.Items.get(attachmentID);
-        if (attachment && attachment.isAttachment()) {
-          const parentItem = attachment.parentItem;
-          const targetID = parentItem ? parentItem.id : attachment.id;
-
-          if (parentItem) {
-            itemIDSet.add(parentItem.id);
-          } else {
-            itemIDSet.add(attachment.id);
-          }
-
-          // 记录匹配详情
-          if (!matchDetails.has(targetID)) {
-            matchDetails.set(targetID, {
-              attachments: [],
-              notes: [],
-              score: 0
-            });
-          }
-
-          const details = matchDetails.get(targetID);
-
-          // 尝试通过 SQL 直接提取 snippet，避免加载完整附件文本
-          let snippet = '';
-          try {
-            const sqlResult = await Zotero.DB.valueQueryAsync(
-              `SELECT substr(content, max(1, instr(lower(content), lower(?1)) - 50), 150) FROM fulltextContent WHERE itemID = ?2`,
-              [query, attachment.id]
-            );
-            if (sqlResult) {
-              snippet = '...' + sqlResult + '...';
-            }
-          } catch (_dbErr) {
-            // Fallback: 加载文本但限制前 50KB
-            try {
-              const content = await attachment.attachmentText || '';
-              if (content) {
-                const searchContent = content.length > 50000 ? content.substring(0, 50000) : content;
-                const queryPos = searchContent.toLowerCase().indexOf(query.toLowerCase());
-                if (queryPos >= 0) {
-                  const start = Math.max(0, queryPos - 50);
-                  const end = Math.min(searchContent.length, queryPos + query.length + 50);
-                  snippet = '...' + searchContent.substring(start, end) + '...';
-                }
-              }
-            } catch (_e) {
-              snippet = '';
-            }
-          }
-
-          details.attachments.push({
-            attachmentID: attachment.id,
-            filename: attachment.attachmentFilename || '',
-            snippet: snippet,
-            score: 1
-          });
-          details.score += 1;
-        }
-
-        // 每 10 个附件让出主线程
-        if (i > 0 && i % 10 === 0) {
-          await new Promise(resolve => setTimeout(resolve, 0));
-        }
-      }
-    }
-
-    if (mode === "note" || mode === "both") {
-      // 搜索笔记内容
-      const s = new Zotero.Search();
-      (s as any).libraryID = libraryID;
-      s.addCondition("itemType", "is", "note");
-
-      // 根据操作符设置搜索条件
-      const searchOperator = operator === "exact" ? "is" : "contains";
-      s.addCondition("note", searchOperator, query);
-
-      const noteIDs = await s.search();
-
-      for (const noteID of noteIDs) {
-        const note = Zotero.Items.get(noteID);
-        if (note && note.isNote()) {
-          const parentItem = note.parentItem;
-          if (parentItem) {
-            itemIDSet.add(parentItem.id);
-          }
-
-          const targetID = parentItem ? parentItem.id : note.id;
-          if (!matchDetails.has(targetID)) {
-            matchDetails.set(targetID, {
-              attachments: [],
-              notes: [],
-              score: 0
-            });
-          }
-          
-          const details = matchDetails.get(targetID);
-          const noteContent = note.getNote();
-          let snippet = '';
-          
-          // 提取匹配片段
-          if (noteContent) {
-            const cleanContent = noteContent.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
-            const queryPos = cleanContent.toLowerCase().indexOf(query.toLowerCase());
-            if (queryPos >= 0) {
-              const start = Math.max(0, queryPos - 50);
-              const end = Math.min(cleanContent.length, queryPos + query.length + 50);
-              snippet = '...' + cleanContent.substring(start, end) + '...';
-            }
-          }
-          
-          details.notes.push({
-            noteID: note.id,
-            snippet: snippet,
-            score: 1
-          });
-          details.score += 1;
-        }
-      }
-    }
-
-    return { itemIDs: Array.from(itemIDSet), matchDetails };
-  } catch (error) {
-    ztoolkit.log(`[SearchEngine] Fulltext search error: ${error}`, "error");
-    return { itemIDs: [], matchDetails };
+  operator: "contains" | "exact" | "regex" = "contains",
+): Promise<{
+  itemIDs: number[];
+  matchDetails: Map<number, any>;
+  mapping: Record<string, any>;
+}> {
+  if (!["attachment", "note", "both"].includes(mode)) {
+    throw new MCPError(400, "Invalid fulltextMode");
   }
+
+  let matcher: ReturnType<typeof createFulltextMatcher>;
+  try {
+    matcher = createFulltextMatcher(query, operator);
+  } catch (error) {
+    throw new MCPError(400, error instanceof Error ? error.message : "Invalid fulltext query");
+  }
+
+  const matchDetails = new Map<number, any>();
+  const mapping: Record<string, any> = {
+    mode: "target",
+    sourceHits: 0,
+    uniqueSources: 0,
+    duplicateSources: 0,
+    targetsMatched: 0,
+    targetsReturned: 0,
+    bySourceType: { attachment: 0, note: 0, annotation: 0 },
+  };
+  const seenSources = new Map<string, string>();
+  async function record(item: Zotero.Item, text: string) {
+    const snippet = matcher.snippet(text);
+    if (!snippet) return;
+    const isNote = item.isNote();
+    const resolved = isNote
+      ? await resolveNoteHit(item, libraryID)
+      : await resolveAttachmentHit(item, libraryID);
+    if (!resolved) return;
+    mapping.sourceHits++;
+    const sourceIdentity =
+      resolved.kind + ":" + libraryID + ":" + resolved.sourceKey;
+    const targetIdentity = resolved.targetID + ":" + resolved.targetKey;
+    const previousTarget = seenSources.get(sourceIdentity);
+    if (previousTarget !== undefined) {
+      if (previousTarget !== targetIdentity) {
+        throw new Error("Conflicting target mapping for source item");
+      }
+      mapping.duplicateSources++;
+      return;
+    }
+    seenSources.set(sourceIdentity, targetIdentity);
+    mapping.uniqueSources++;
+    mapping.bySourceType[resolved.kind]++;
+    const target = resolved.target;
+    let details = matchDetails.get(target.id);
+    if (!details) {
+      details = {
+        attachments: [],
+        notes: [],
+        sources: [],
+        score: 0,
+        targetID: resolved.targetID,
+        targetKey: resolved.targetKey,
+      };
+      matchDetails.set(target.id, details);
+      mapping.targetsMatched++;
+    } else if (details.targetKey !== resolved.targetKey) {
+      throw new Error("Target item identity conflict");
+    }
+    if (resolved.kind === "note") {
+      details.notes.push({
+        noteID: resolved.sourceID,
+        noteKey: resolved.sourceKey,
+        snippet,
+        score: 1,
+      });
+      details.sources.push({
+        type: "note",
+        libraryID: resolved.sourceLibraryID,
+        id: resolved.sourceID,
+        key: resolved.sourceKey,
+        targetKey: resolved.targetKey,
+        parentKey: resolved.directParentKey,
+        matchType: "fulltext",
+        snippet,
+        score: 1,
+      });
+    } else {
+      let filename = "";
+      let contentType = "";
+      let linkMode: any = null;
+      try {
+        filename =
+          typeof item.attachmentFilename === "string"
+            ? item.attachmentFilename
+            : "";
+        contentType =
+          typeof item.attachmentContentType === "string"
+            ? item.attachmentContentType
+            : "";
+        linkMode =
+          typeof item.attachmentLinkMode === "number"
+            ? item.attachmentLinkMode
+            : null;
+      } catch {
+        throw new Error("Unable to read attachment source metadata");
+      }
+      details.attachments.push({
+        attachmentID: resolved.sourceID,
+        attachmentKey: resolved.sourceKey,
+        filename,
+        snippet,
+        score: 1,
+      });
+      details.sources.push({
+        type: "attachment",
+        libraryID: resolved.sourceLibraryID,
+        id: resolved.sourceID,
+        key: resolved.sourceKey,
+        targetKey: resolved.targetKey,
+        parentKey: resolved.directParentKey,
+        matchType: "fulltext",
+        filename,
+        contentType,
+        linkMode,
+        snippet,
+        score: 1,
+      });
+    }
+    details.score++;
+  }
+
+  async function sourceIds(type: "note" | "attachment"): Promise<number[]> {
+    const s = new Zotero.Search();
+    (s as any).libraryID = libraryID;
+    s.addCondition("itemType", "is", type);
+    return await s.search();
+  }
+
+  async function sources(type: "note" | "attachment") {
+    const ids = await sourceIds(type);
+    return ids.length ? Zotero.Items.getAsync(ids) : [];
+  }
+
+  if (mode !== "attachment") {
+    const parser: nsIParserUtils = (Components.classes as any)["@mozilla.org/parserutils;1"]
+      .getService(Components.interfaces.nsIParserUtils);
+    const notes = await sources("note");
+    for (const note of notes) {
+      let isNote = false;
+      try {
+        isNote = typeof note?.isNote === "function" && note.isNote() === true;
+      } catch {
+        throw new Error(HIT_TARGET_ERRORS.sourceType);
+      }
+      if (!isNote) throw new Error(HIT_TARGET_ERRORS.sourceType);
+      let deleted: any;
+      try {
+        deleted = note.deleted;
+      } catch {
+        throw new Error(HIT_TARGET_ERRORS.sourceDeleted);
+      }
+      if (typeof deleted !== "boolean") {
+        throw new Error(HIT_TARGET_ERRORS.sourceDeleted);
+      }
+      if (deleted) continue;
+      await record(note, notePlainTextCached(note, parser));
+    }
+  }
+
+  if (mode !== "note") {
+    // 2.4.1 perf: resolve candidate attachment IDs BEFORE loading item objects/cache files.
+    // Attachments excluded by the FTS index (not matching the indexed term and already indexed)
+    // were previously loaded and read from disk only to be discarded.
+    const attachmentIDs = await sourceIds("attachment");
+    // Per-item stats are needed only for non-cached text types. Never use
+    // attachmentText or indexItems: both can trigger PDF extraction.
+    const indexed = new Set(await Zotero.DB.columnQueryAsync<number>(
+      "SELECT itemID FROM fulltextItems JOIN items USING (itemID) " +
+      "WHERE libraryID=? AND indexedChars>0", [libraryID],
+    ));
+    const ft = Zotero.FullText as typeof Zotero.FullText & {
+      findItemsWithContent?: (term: string, libraryID: number) => Promise<number[] | null>;
+    };
+    let candidateIDs = attachmentIDs;
+    if (matcher.word && ft.findItemsWithContent && attachmentIDs.length > 0) {
+      const hits = await ft.findItemsWithContent(matcher.word, libraryID);
+      if (hits !== null) {
+        // Items whose FTS index has not been populated can still have a cache.
+        const covered = new Set(await Zotero.DB.columnQueryAsync<number>(
+          "SELECT itemID FROM ftindex.fulltextIndexState JOIN items USING (itemID) WHERE libraryID=?",
+          [libraryID],
+        ));
+        const found = new Set(hits);
+        candidateIDs = attachmentIDs.filter(id => !covered.has(id) || found.has(id));
+      }
+    }
+    const candidates = candidateIDs.length ? await Zotero.Items.getAsync(candidateIDs) : [];
+
+    async function readSource(item: Zotero.Item) {
+      let isAttachment = false;
+      try {
+        isAttachment = typeof item?.isAttachment === "function" && item.isAttachment() === true;
+      } catch {
+        throw new Error(HIT_TARGET_ERRORS.sourceType);
+      }
+      if (!isAttachment) throw new Error(HIT_TARGET_ERRORS.sourceType);
+      let deleted: any;
+      try {
+        deleted = item.deleted;
+      } catch {
+        throw new Error(HIT_TARGET_ERRORS.sourceDeleted);
+      }
+      if (typeof deleted !== "boolean") {
+        throw new Error(HIT_TARGET_ERRORS.sourceDeleted);
+      }
+      if (deleted) return;
+      const mime = item.attachmentContentType || "";
+      try {
+        if (ft.isCachedMIMEType(mime)) {
+          return await IOUtils.readUTF8(ft.getItemCacheFile(item).path);
+        }
+        if (indexed.has(item.id) && Zotero.MIME.isTextType(mime)) {
+          const path = await item.getFilePathAsync();
+          if (!path) return;
+          const text = await Zotero.File.getContentsAsync(path, item.attachmentCharset || "utf-8");
+          if (typeof text === "string") return text;
+        }
+      } catch (error) {
+        if ((error as Error).name !== "NotFoundError") {
+          throw new MCPError(500, "Unable to read indexed attachment " + item.key);
+        }
+      }
+    }
+    for (let i = 0; i < candidates.length; i += 8) {
+      const batch = candidates.slice(i, i + 8);
+      const texts = await Promise.all(batch.map(readSource));
+      for (let j = 0; j < batch.length; j++) {
+        const text = texts[j];
+        if (text) await record(batch[j], text);
+      }
+    }
+  }
+
+  return { itemIDs: [...matchDetails.keys()], matchDetails, mapping };
 }
 
 /**
@@ -604,6 +788,674 @@ function applyAdvancedFilters(
   });
 }
 
+function safeTargetRead<T>(fn: () => T, message: string): T {
+  try {
+    return fn();
+  } catch {
+    throw new Error(message);
+  }
+}
+
+function targetIsAttachment(item: any): boolean {
+  try {
+    if (typeof item?.isAttachment !== "function") {
+      throw new Error();
+    }
+    const value = item.isAttachment();
+    if (typeof value !== "boolean") throw new Error();
+    return value;
+  } catch {
+    throw new Error("Unable to determine target item type");
+  }
+}
+
+function targetIsNote(item: any): boolean {
+  try {
+    if (typeof item?.isNote !== "function") throw new Error();
+    const value = item.isNote();
+    if (typeof value !== "boolean") throw new Error();
+    return value;
+  } catch {
+    throw new Error("Unable to determine target item type");
+  }
+}
+
+function matchTargetTags(
+  item: any,
+  params: SearchParams,
+): { matched: boolean; matchedTags?: string[] } {
+  const rawTags =
+    params.tags !== undefined ? params.tags : params.tag;
+  const queryTags = Array.isArray(rawTags)
+    ? rawTags
+    : rawTags
+      ? [rawTags]
+      : [];
+  if (!queryTags.length) return { matched: true };
+  const tagMatch = params.tagMatch || "exact";
+  const tagMode = params.tagMode || "any";
+  let itemTags: string[];
+  try {
+    if (typeof item.getTags !== "function") throw new Error();
+    const tags = item.getTags();
+    if (!Array.isArray(tags)) throw new Error();
+    itemTags = tags.map((t: any) => String(t?.tag ?? t));
+  } catch {
+    throw new Error("Unable to read target item tags");
+  }
+  const matchedTags: string[] = [];
+  for (const queryTag of queryTags) {
+    const isMatch = itemTags.some((itemTag) => {
+      switch (tagMatch) {
+        case "contains":
+          return itemTag.toLowerCase().includes(queryTag.toLowerCase());
+        case "startsWith":
+          return itemTag.toLowerCase().startsWith(queryTag.toLowerCase());
+        case "exact":
+        default:
+          return itemTag.toLowerCase() === queryTag.toLowerCase();
+      }
+    });
+    if (isMatch) matchedTags.push(queryTag);
+  }
+  const uniqueMatched = [...new Set(matchedTags)];
+  let shouldInclude = false;
+  switch (tagMode) {
+    case "all":
+      shouldInclude = uniqueMatched.length === queryTags.length;
+      break;
+    case "none":
+      shouldInclude = uniqueMatched.length === 0;
+      break;
+    case "any":
+    default:
+      shouldInclude = uniqueMatched.length > 0;
+      break;
+  }
+  return { matched: shouldInclude, matchedTags: uniqueMatched };
+}
+
+async function targetMatchesLegacyFilters(
+  item: any,
+  params: SearchParams,
+  libraryID: number,
+  resolvedCollection: any,
+): Promise<{ matched: boolean; matchedTags?: string[] }> {
+  if (params.key) {
+    const key = safeTargetRead(
+      () => item?.key,
+      "Unable to read target item identity",
+    );
+    if (key !== params.key) return { matched: false };
+  }
+  if (params.title) {
+    const title = safeTargetRead(
+      () => item.getField("title") || "",
+      "Unable to read target item metadata",
+    );
+    const operator = params.titleOperator || "contains";
+    if (!matchesFieldQuery(title, operator, params.title)) {
+      return { matched: false };
+    }
+  }
+  if (params.creator) {
+    const creators = safeTargetRead(() => {
+      if (typeof item.getCreators !== "function") throw new Error();
+      const list = item.getCreators();
+      if (!Array.isArray(list)) throw new Error();
+      return list
+        .map((c: any) => ((c?.firstName || "") + " " + (c?.lastName || "")).trim())
+        .join(" ");
+    }, "Unable to read target item creators");
+    const operator = params.creatorOperator || "contains";
+    if (!matchesFieldQuery(creators, operator, params.creator)) {
+      return { matched: false };
+    }
+  }
+  if (params.year !== undefined && params.year !== "") {
+    const date = String(
+      safeTargetRead(
+        () => item.getField("date") || "",
+        "Unable to read target item metadata",
+      ),
+    );
+    const year = date.match(/\d{4}/)?.[0] || "";
+    if (year !== String(params.year).trim()) return { matched: false };
+  }
+  if (params.doi !== undefined && params.doi !== "") {
+    const doi = String(
+      safeTargetRead(
+        () => item.getField("DOI") || "",
+        "Unable to read target item metadata",
+      ),
+    );
+    if (!doi.toLowerCase().includes(String(params.doi).toLowerCase())) {
+      return { matched: false };
+    }
+  }
+  if (params.isbn !== undefined && params.isbn !== "") {
+    const isbn = String(
+      safeTargetRead(
+        () => item.getField("ISBN") || "",
+        "Unable to read target item metadata",
+      ),
+    );
+    if (!isbn.toLowerCase().includes(String(params.isbn).toLowerCase())) {
+      return { matched: false };
+    }
+  }
+  if (params.collection !== undefined && params.collection !== "") {
+    if (!resolvedCollection) return { matched: false };
+    const memberships = getItemCollections(item, libraryID);
+    if (!memberships.includes(resolvedCollection.id)) {
+      return { matched: false };
+    }
+  }
+  for (const flag of ["hasAttachment", "hasNote"] as const) {
+    const raw = params[flag];
+    if (raw === undefined || raw === "") continue;
+    const text = String(raw);
+    if (text !== "true" && text !== "false") {
+      throw new Error("Invalid target filter parameter");
+    }
+    const want = text === "true";
+    const count = safeTargetRead(() => {
+      if (flag === "hasAttachment") {
+        if (targetIsAttachment(item)) return 0;
+        if (typeof item.getAttachments !== "function") throw new Error();
+        const ids = item.getAttachments();
+        if (!Array.isArray(ids)) throw new Error();
+        return ids.length;
+      }
+      if (targetIsNote(item)) return 0;
+      if (typeof item.getNotes !== "function") throw new Error();
+      const ids = item.getNotes();
+      if (!Array.isArray(ids)) throw new Error();
+      return ids.length;
+    }, "Unable to read target item metadata");
+    if ((count > 0) !== want) return { matched: false };
+  }
+  const tagResult = matchTargetTags(item, params);
+  if (!tagResult.matched) return { matched: false };
+  if (params.includeAttachments === "false" && targetIsAttachment(item)) {
+    return { matched: false };
+  }
+  try {
+    if (applyAdvancedFilters([item], params).length === 0) {
+      return { matched: false };
+    }
+  } catch {
+    throw new Error("Unable to read target item metadata");
+  }
+  return { matched: true, matchedTags: tagResult.matchedTags };
+}
+
+function normalizeHitSources(sources: any[]): any[] {
+  return [...sources].sort((a, b) => {
+    if (a.type !== b.type) return a.type < b.type ? -1 : 1;
+    if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+    return (a.id || 0) - (b.id || 0);
+  });
+}
+
+function countHitSources(sources: any[]): {
+  attachment: number;
+  note: number;
+  annotation: number;
+} {
+  const counts = { attachment: 0, note: 0, annotation: 0 };
+  for (const source of sources) {
+    if (source.type === "attachment") counts.attachment++;
+    else if (source.type === "note") counts.note++;
+    else if (source.type === "annotation") counts.annotation++;
+  }
+  return counts;
+}
+
+async function loadValidatedTargetSummary(
+  item: any,
+  libraryID: number,
+): Promise<any[]> {
+  if (targetIsAttachment(item)) return [];
+  const isNoteTarget = targetIsNote(item);
+  let attachmentIDs: any;
+  try {
+    if (typeof item.getAttachments !== "function") {
+      if (isNoteTarget) return [];
+      throw new Error();
+    }
+    attachmentIDs = item.getAttachments();
+  } catch {
+    throw new Error("Unable to read attachments for a target item");
+  }
+  if (!Array.isArray(attachmentIDs)) {
+    throw new Error("Unable to read attachments for a target item");
+  }
+  const targetKey = safeTargetRead(
+    () => item.key,
+    "Unable to determine target item identity",
+  );
+  if (typeof targetKey !== "string" || targetKey.length === 0) {
+    throw new Error("Unable to determine target item identity");
+  }
+  const validated: any[] = [];
+  for (const attachmentID of attachmentIDs) {
+    const info = await loadValidatedAttachment(
+      attachmentID,
+      item,
+      targetKey,
+      libraryID,
+      "Target item returned an invalid attachment relation",
+    );
+    validated.push({
+      key: info.key,
+      filename: info.filename,
+      contentType: info.contentType,
+      linkMode: info.linkMode,
+    });
+  }
+  return validated;
+}
+
+async function formatTargetResultItem(
+  item: any,
+  sources: any[],
+  params: SearchParams,
+  libraryID: number,
+  matchedTags: string[] | undefined,
+  useRelevanceScoring: boolean,
+): Promise<Record<string, any>> {
+  const formatted = formatItemBrief(item);
+  if (targetIsAttachment(item)) {
+    let filePath = "";
+    try {
+      filePath =
+        typeof item.getFilePath === "function" ? item.getFilePath() || "" : "";
+    } catch {
+      filePath = "";
+    }
+    formatted.attachments = [
+      {
+        key: item.key,
+        filename: item.attachmentFilename || "",
+        filePath,
+        contentType: item.attachmentContentType || "",
+        linkMode: item.attachmentLinkMode,
+      },
+    ];
+  } else {
+    const validated = await loadValidatedTargetSummary(item, libraryID);
+    formatted.attachments = validated.slice(0, 3);
+    if (validated.length > 3) {
+      formatted.attachmentsTruncated = true;
+      formatted.totalAttachments = validated.length;
+    }
+  }
+  if (matchedTags && matchedTags.length > 0) {
+    formatted.matchedTags = matchedTags;
+  }
+  if (useRelevanceScoring) {
+    try {
+      const { score, matchedFields } = calculateRelevanceScore(item, params);
+      formatted.relevanceScore = score;
+      formatted.matchedFields = matchedFields;
+    } catch {
+      // Relevance scoring is auxiliary and must not hide the mapped result.
+    }
+  }
+  const sortedSources = normalizeHitSources(sources);
+  const counts = countHitSources(sortedSources);
+  formatted.targetKey = item.key;
+  formatted.targetLibraryID = libraryID;
+  formatted.hitSources = sortedSources;
+  formatted.sourceCount = sortedSources.length;
+  formatted.sourceCounts = counts;
+  return formatted;
+}
+
+async function searchAttachmentTargets(
+  params: SearchParams,
+  libraryID: number,
+  limit: number,
+  offset: number,
+  sort: string,
+  direction: string,
+  startTime: number,
+): Promise<Record<string, any>> {
+  if (params.key) {
+    throw new Error('targetMode "target" cannot be combined with key or itemID');
+  }
+  const search = new Zotero.Search();
+  (search as any).libraryID = libraryID;
+  search.addCondition("itemType", "is", "attachment");
+  let rawIDs: any;
+  try {
+    rawIDs = await search.search();
+  } catch {
+    throw new Error("Unable to load attachment sources");
+  }
+  if (!Array.isArray(rawIDs)) {
+    throw new Error("Attachment source search returned an invalid result");
+  }
+  const uniqueIDs: number[] = [];
+  const seenIDs = new Set<number>();
+  for (const value of rawIDs) {
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value <= 0
+    ) {
+      throw new Error("Attachment source search returned an invalid result");
+    }
+    if (!seenIDs.has(value)) {
+      seenIDs.add(value);
+      uniqueIDs.push(value);
+    }
+  }
+  const loadedByID = new Map<number, any>();
+  for (let index = 0; index < uniqueIDs.length; index += 500) {
+    const chunk = uniqueIDs.slice(index, index + 500);
+    let loaded: any;
+    try {
+      loaded = await Zotero.Items.getAsync(chunk);
+    } catch {
+      throw new Error("Unable to load attachment sources");
+    }
+    if (!Array.isArray(loaded)) {
+      throw new Error("Attachment source search returned an invalid result");
+    }
+    const chunkSet = new Set(chunk);
+    for (const item of loaded) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error("Attachment source search returned an invalid result");
+      }
+      let id: any;
+      try {
+        id = item.id;
+      } catch {
+        throw new Error("Unable to determine source item identity");
+      }
+      if (
+        typeof id !== "number" ||
+        !Number.isSafeInteger(id) ||
+        id <= 0 ||
+        !chunkSet.has(id)
+      ) {
+        throw new Error("Attachment source search returned an invalid result");
+      }
+      loadedByID.set(id, item);
+    }
+    for (const id of chunk) {
+      if (!loadedByID.has(id)) {
+        throw new Error("Unable to load attachment sources");
+      }
+    }
+  }
+
+  const mapping: Record<string, any> = {
+    mode: "target",
+    sourceHits: 0,
+    uniqueSources: 0,
+    duplicateSources: 0,
+    targetsMatched: 0,
+    targetsReturned: 0,
+    bySourceType: { attachment: 0, note: 0, annotation: 0 },
+  };
+  const sourceTargets = new Map<string, string>();
+  const targetGroups = new Map<
+    string,
+    {
+      target: any;
+      targetID: number;
+      targetKey: string;
+      sources: Map<string, any>;
+      matchedTags?: string[];
+    }
+  >();
+  const q = typeof params.q === "string" ? params.q.trim().toLowerCase() : "";
+  for (const rawID of rawIDs) {
+    const item = loadedByID.get(rawID);
+    if (!item) throw new Error("Unable to load attachment sources");
+    if (q) {
+      const matches = safeTargetRead(() => {
+        const title = item.getField("title");
+        const filename = item.attachmentFilename;
+        if (title !== undefined && title !== null && typeof title !== "string") {
+          throw new Error();
+        }
+        if (
+          filename !== undefined &&
+          filename !== null &&
+          typeof filename !== "string"
+        ) {
+          throw new Error();
+        }
+        const titleMatch =
+          typeof title === "string" && title.toLowerCase().includes(q);
+        const filenameMatch =
+          typeof filename === "string" && filename.toLowerCase().includes(q);
+        return titleMatch || filenameMatch;
+      }, "Unable to read attachment source metadata");
+      if (!matches) continue;
+    }
+    const resolved = await resolveAttachmentHit(item, libraryID);
+    if (!resolved) continue;
+    mapping.sourceHits++;
+    const sourceIdentity = "attachment:" + libraryID + ":" + resolved.sourceKey;
+    const targetIdentity = resolved.targetID + ":" + resolved.targetKey;
+    const previous = sourceTargets.get(sourceIdentity);
+    if (previous !== undefined) {
+      if (previous !== targetIdentity) {
+        throw new Error("Conflicting target mapping for source item");
+      }
+      mapping.duplicateSources++;
+      continue;
+    }
+    sourceTargets.set(sourceIdentity, targetIdentity);
+    mapping.uniqueSources++;
+    mapping.bySourceType.attachment++;
+    const groupKey = libraryID + ":" + resolved.targetKey;
+    let group = targetGroups.get(groupKey);
+    if (!group) {
+      group = {
+        target: resolved.target,
+        targetID: resolved.targetID,
+        targetKey: resolved.targetKey,
+        sources: new Map(),
+      };
+      targetGroups.set(groupKey, group);
+    } else if (group.targetID !== resolved.targetID) {
+      throw new Error("Target item identity conflict");
+    }
+    let filename = "";
+    let contentType = "";
+    let linkMode: any = null;
+    try {
+      filename =
+        typeof item.attachmentFilename === "string"
+          ? item.attachmentFilename
+          : "";
+      contentType =
+        typeof item.attachmentContentType === "string"
+          ? item.attachmentContentType
+          : "";
+      linkMode =
+        typeof item.attachmentLinkMode === "number"
+          ? item.attachmentLinkMode
+          : null;
+    } catch {
+      throw new Error("Unable to read attachment source metadata");
+    }
+    group.sources.set(sourceIdentity, {
+      type: "attachment",
+      libraryID: resolved.sourceLibraryID,
+      id: resolved.sourceID,
+      key: resolved.sourceKey,
+      targetKey: resolved.targetKey,
+      parentKey: resolved.directParentKey,
+      matchType: "attachment_metadata",
+      filename,
+      contentType,
+      linkMode,
+    });
+  }
+  mapping.targetsMatched = targetGroups.size;
+
+  let resolvedCollection: any = null;
+  if (params.collection) {
+    try {
+      resolvedCollection = await Zotero.Collections.getByLibraryAndKeyAsync(
+        libraryID,
+        params.collection,
+      );
+    } catch {
+      throw new Error("Unable to resolve target collection");
+    }
+    if (resolvedCollection) {
+      let colLibrary: any;
+      let colID: any;
+      let colDeleted: any;
+      try {
+        colLibrary = resolvedCollection.libraryID;
+        colID = resolvedCollection.id;
+        colDeleted = resolvedCollection.deleted;
+      } catch {
+        throw new Error("Unable to resolve target collection");
+      }
+      if (
+        colLibrary !== libraryID ||
+        typeof colID !== "number" ||
+        !Number.isSafeInteger(colID) ||
+        colID <= 0 ||
+        typeof colDeleted !== "boolean"
+      ) {
+        throw new Error("Unable to resolve target collection");
+      }
+      if (colDeleted) resolvedCollection = null;
+    }
+  }
+  const filteredGroups: Array<typeof targetGroups extends Map<string, infer V> ? V : never> = [];
+  for (const group of targetGroups.values()) {
+    const filterResult = await targetMatchesLegacyFilters(
+      group.target,
+      params,
+      libraryID,
+      resolvedCollection,
+    );
+    if (!filterResult.matched) continue;
+    group.matchedTags = filterResult.matchedTags;
+    filteredGroups.push(group);
+  }
+  const total = filteredGroups.length;
+  const directionLower = String(direction).toLowerCase();
+  let orderedGroups = filteredGroups;
+  if (sort === "relevance") {
+    const scored = filteredGroups.map((group) => ({
+      group,
+      ...calculateRelevanceScore(group.target, params),
+    }));
+    scored.sort((a, b) => {
+      if (a.score !== b.score) {
+        return directionLower === "asc"
+          ? a.score - b.score
+          : b.score - a.score;
+      }
+      return a.group.targetKey < b.group.targetKey
+        ? -1
+        : a.group.targetKey > b.group.targetKey
+          ? 1
+          : 0;
+    });
+    orderedGroups = scored.map((entry) => entry.group);
+  } else {
+    const groupByID = new Map<number, (typeof filteredGroups)[number]>();
+    for (const group of filteredGroups) groupByID.set(group.targetID, group);
+    const sortedItems = await sortTargetItemsWithYield(
+      filteredGroups.map((group) => group.target),
+      sort,
+      directionLower,
+    );
+    orderedGroups = sortedItems
+      .map((item) => groupByID.get(item.id))
+      .filter(Boolean) as typeof filteredGroups;
+  }
+  const pageGroups = orderedGroups.slice(offset, offset + limit);
+  const useRelevanceScoring =
+    params.relevanceScoring === "true" || sort === "relevance";
+  const results: Record<string, any>[] = [];
+  for (const group of pageGroups) {
+    results.push(
+      await formatTargetResultItem(
+        group.target,
+        [...group.sources.values()],
+        params,
+        libraryID,
+        group.matchedTags,
+        useRelevanceScoring,
+      ),
+    );
+  }
+  mapping.targetsReturned = total;
+  return {
+    query: params,
+    pagination: {
+      limit,
+      offset,
+      total,
+      hasMore: offset + limit < total,
+    },
+    searchTime: `${Date.now() - startTime}ms`,
+    results,
+    searchFeatures: ["targetMapping", "attachment_metadata"],
+    mapping,
+    version: "2.0",
+  };
+}
+
+function parseTargetPaginationParams(
+  params: any,
+  defaultLimit: number,
+): { limit: number; offset: number } {
+  const rawLimit = params?.limit;
+  let limit: number;
+  if (
+    rawLimit === undefined ||
+    rawLimit === "" ||
+    rawLimit === 0 ||
+    rawLimit === "0"
+  ) {
+    limit = defaultLimit;
+  } else if (
+    typeof rawLimit === "number" &&
+    Number.isSafeInteger(rawLimit) &&
+    rawLimit > 0
+  ) {
+    limit = rawLimit;
+  } else if (typeof rawLimit === "string" && /^[1-9]\d*$/.test(rawLimit)) {
+    limit = parseInt(rawLimit, 10);
+  } else {
+    throw new MCPError(400, "limit must be a positive integer");
+  }
+  limit = Math.min(limit, 500);
+
+  const rawOffset = params?.offset;
+  let offset = 0;
+  if (rawOffset !== undefined && rawOffset !== "") {
+    if (
+      typeof rawOffset === "number" &&
+      Number.isSafeInteger(rawOffset) &&
+      rawOffset >= 0
+    ) {
+      offset = rawOffset;
+    } else if (typeof rawOffset === "string" && /^\d+$/.test(rawOffset)) {
+      offset = parseInt(rawOffset, 10);
+    } else {
+      throw new MCPError(400, "offset must be a non-negative integer");
+    }
+  }
+  return { limit, offset };
+}
+
 /**
  * 处理搜索引擎请求
  * @param params 搜索参数
@@ -618,8 +1470,8 @@ export async function handleSearchRequest(
 
   // --- 1. 参数处理和验证 ---
   const libraryID = params.libraryID ?? Zotero.Libraries.userLibraryID;
-  const limit = Math.min(parseInt(params.limit || "100", 10), 500);
-  const offset = parseInt(params.offset || "0", 10);
+  let limit = Math.min(parseInt(params.limit || "100", 10), 500);
+  let offset = parseInt(params.offset || "0", 10);
   const sort = params.sort || "dateAdded";
   const direction = params.direction || "desc";
 
@@ -636,8 +1488,35 @@ export async function handleSearchRequest(
     );
   }
 
+  const targetMode = params.targetMode === undefined ? "source" : params.targetMode;
+  if (targetMode !== "source" && targetMode !== "target") {
+    throw new MCPError(400, 'Invalid targetMode: expected "source" or "target"');
+  }
+  if (targetMode === "target" && !params.fulltext && params.itemType !== "attachment") {
+    throw new MCPError(
+      400,
+      'targetMode "target" requires fulltext or itemType="attachment"',
+    );
+  }
+  if (targetMode === "target") {
+    const parsedPagination = parseTargetPaginationParams(params, 100);
+    limit = parsedPagination.limit;
+    offset = parsedPagination.offset;
+  }
+  if (targetMode === "target" && !params.fulltext && params.itemType === "attachment") {
+    return await searchAttachmentTargets(
+      params,
+      libraryID,
+      limit,
+      offset,
+      sort,
+      direction,
+      startTime,
+    );
+  }
+
   // --- 2. 精确 Key 查找 (优先) ---
-  if (params.key) {
+  if (params.key && !params.fulltext) {
     const item = await Zotero.Items.getByLibraryAndKeyAsync(
       libraryID,
       params.key,
@@ -653,6 +1532,7 @@ export async function handleSearchRequest(
   // --- 3. 处理全文搜索 (优先级高) ---
   let fulltextItemIDs: number[] = [];
   let fulltextMatchDetails = new Map<number, any>();
+  let fulltextMapping: Record<string, any> | null = null;
 
   if (params.fulltext) {
     const mode = params.fulltextMode || "both";
@@ -660,20 +1540,26 @@ export async function handleSearchRequest(
     const fulltextResult = await performFulltextSearch(params.fulltext, libraryID, mode, operator);
     fulltextItemIDs = fulltextResult.itemIDs;
     fulltextMatchDetails = fulltextResult.matchDetails;
+    fulltextMapping = fulltextResult.mapping;
 
     if (fulltextItemIDs.length === 0) {
-      return {
+      const emptyResponse: Record<string, any> = {
         query: params,
         pagination: { limit, offset, total: 0, hasMore: false },
         searchTime: `${Date.now() - startTime}ms`,
         results: [],
         searchFeatures: ["fulltext"]
       };
+      if (targetMode === "target" && fulltextMapping) {
+        emptyResponse.mapping = { ...fulltextMapping, targetsReturned: 0 };
+        emptyResponse.searchFeatures.push("targetMapping");
+      }
+      return emptyResponse;
     }
   }
 
   // --- 3.5. 独立附件特殊处理（Zotero.Search 不能可靠搜索 attachment 类型条目）---
-  if (params.itemType === "attachment") {
+  if (params.itemType === "attachment" && !params.fulltext) {
     // 用干净的搜索对象找所有附件（包括子附件），再内存过滤出独立项
     const attachSearch = new Zotero.Search();
     (attachSearch as any).libraryID = libraryID;
@@ -765,7 +1651,7 @@ export async function handleSearchRequest(
       params.collection,
     );
     if (collection) {
-      s.addCondition("collection", "is", collection.id);
+      s.addCondition("collection", "is", collection.key);
     } else {
       return {
         // 无效 collection，返回空结果
@@ -780,29 +1666,46 @@ export async function handleSearchRequest(
   if (params.hasAttachment)
     s.addCondition("attachment", "is", params.hasAttachment);
   if (params.hasNote) s.addCondition("note", "is", params.hasNote);
-  if (params.includeAttachments !== "true")
+  // An orphan match keeps its own identity unless explicitly excluded.
+  if (params.fulltext ? params.includeAttachments === "false" : params.includeAttachments !== "true")
     s.addCondition("itemType", "isNot", "attachment");
-  if (params.includeNotes !== "true")
+  if (params.fulltext ? params.includeNotes === "false" : params.includeNotes !== "true")
     s.addCondition("itemType", "isNot", "note");
 
   // --- 4. 执行初步搜索 ---
   let initialItemIDs: number[];
   
-  if (params.fulltext && fulltextItemIDs.length > 0) {
-    // 如果指定了全文搜索，使用全文搜索结果
+  if (params.fulltext) {
+    // Apply metadata conditions to the resolved parent, not to the source
+    // note or attachment. Preserve the order of full-text matches.
     initialItemIDs = fulltextItemIDs;
+    if (params.key) {
+      const target = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, params.key);
+      initialItemIDs = target ? initialItemIDs.filter(id => id === target.id) : [];
+    }
+    if (params.q || params.collection || params.hasAttachment || params.hasNote ||
+        params.includeAttachments === "false" || params.includeNotes === "false" ||
+        Object.keys(fieldMappings).some(k => params[k as keyof SearchParams])) {
+      const allowed = new Set(await s.search());
+      initialItemIDs = initialItemIDs.filter(id => allowed.has(id));
+    }
   } else {
     // 否则执行常规搜索
     initialItemIDs = await s.search();
   }
   
   if (initialItemIDs.length === 0) {
-    return {
+    const emptyResponse: Record<string, any> = {
       query: params,
       pagination: { limit, offset, total: 0, hasMore: false },
       searchTime: `${Date.now() - startTime}ms`,
       results: [],
     };
+    if (targetMode === "target" && fulltextMapping) {
+      emptyResponse.mapping = { ...fulltextMapping, targetsReturned: 0 };
+      emptyResponse.searchFeatures = ["fulltext", "targetMapping"];
+    }
+    return emptyResponse;
   }
 
   // --- 5. 判断是否需要内存过滤/排序 ---
@@ -819,6 +1722,7 @@ export async function handleSearchRequest(
     "publicationTitleOperator", "language", "rights", "url", "extra",
   ];
   const needsInMemoryFiltering =
+    targetMode === "target" ||
     queryTags.length > 0 ||
     params.relevanceScoring === "true" ||
     sort === "relevance" ||
@@ -841,9 +1745,11 @@ export async function handleSearchRequest(
       const paginatedIDs = initialItemIDs.slice(offset, offset + limit);
       items = await Zotero.Items.getAsync(paginatedIDs);
     } else {
-      // 其他排序字段需要加载 items，但限制上限
-      const cappedIDs = initialItemIDs.slice(0, Math.min(initialItemIDs.length, 2000));
-      items = await Zotero.Items.getAsync(cappedIDs);
+      // A page boundary is meaningful only after sorting the complete set.
+      items = [];
+      for (let i = 0; i < initialItemIDs.length; i += 500) {
+        items.push(...await Zotero.Items.getAsync(initialItemIDs.slice(i, i + 500)));
+      }
       // 使用预计算排序键（Schwartzian transform）
       items = await sortItemsWithYield(items, sort, direction);
     }
@@ -924,6 +1830,9 @@ export async function handleSearchRequest(
           return { item, relevanceScore: score, matchedFields };
         });
         scoredItems.sort((a, b) => {
+          if (a.relevanceScore === b.relevanceScore) {
+            return a.item.key < b.item.key ? -1 : a.item.key > b.item.key ? 1 : 0;
+          }
           return direction === "asc"
             ? a.relevanceScore - b.relevanceScore
             : b.relevanceScore - a.relevanceScore;
@@ -931,10 +1840,16 @@ export async function handleSearchRequest(
         items = scoredItems.map((si) => si.item);
       } else {
         // 非相关性排序：先排序，评分延后到分页后再算
-        items = await sortItemsWithYield(items, sort, direction);
+        items =
+          targetMode === "target"
+            ? await sortTargetItemsWithYield(items, sort, direction.toLowerCase())
+            : await sortItemsWithYield(items, sort, direction);
       }
     } else {
-      items = await sortItemsWithYield(items, sort, direction);
+      items =
+        targetMode === "target"
+          ? await sortTargetItemsWithYield(items, sort, direction.toLowerCase())
+          : await sortItemsWithYield(items, sort, direction);
     }
   }
 
@@ -955,34 +1870,43 @@ export async function handleSearchRequest(
     const formatted = formatItemBrief(item);
 
     // 添加附件信息（不含 filePath，避免同步文件 I/O）
-    try {
-      const attachmentIDs = item.getAttachments();
-      if (attachmentIDs && attachmentIDs.length > 0) {
-        // 限制每个 item 最多 3 个附件
-        const cappedIDs = attachmentIDs.slice(0, 3);
-        const attachments: any[] = [];
-        for (const id of cappedIDs) {
-          const attachment = Zotero.Items.get(id);
-          if (attachment && attachment.isAttachment()) {
-            attachments.push({
-              key: attachment.key,
-              filename: attachment.attachmentFilename || '',
-              contentType: attachment.attachmentContentType || '',
-              linkMode: attachment.attachmentLinkMode
-            });
+    if (targetMode === "target") {
+      const validatedAttachments = await loadValidatedTargetSummary(item, libraryID);
+      formatted.attachments = validatedAttachments.slice(0, 3);
+      if (validatedAttachments.length > 3) {
+        formatted.attachmentsTruncated = true;
+        formatted.totalAttachments = validatedAttachments.length;
+      }
+    } else {
+      try {
+        const attachmentIDs = item.getAttachments();
+        if (attachmentIDs && attachmentIDs.length > 0) {
+          // 限制每个 item 最多 3 个附件
+          const cappedIDs = attachmentIDs.slice(0, 3);
+          const attachments: any[] = [];
+          for (const id of cappedIDs) {
+            const attachment = Zotero.Items.get(id);
+            if (attachment && attachment.isAttachment()) {
+              attachments.push({
+                key: attachment.key,
+                filename: attachment.attachmentFilename || '',
+                contentType: attachment.attachmentContentType || '',
+                linkMode: attachment.attachmentLinkMode
+              });
+            }
           }
+          formatted.attachments = attachments;
+          if (attachmentIDs.length > 3) {
+            formatted.attachmentsTruncated = true;
+            formatted.totalAttachments = attachmentIDs.length;
+          }
+        } else {
+          formatted.attachments = [];
         }
-        formatted.attachments = attachments;
-        if (attachmentIDs.length > 3) {
-          formatted.attachmentsTruncated = true;
-          formatted.totalAttachments = attachmentIDs.length;
-        }
-      } else {
+      } catch (error) {
+        ztoolkit.log(`[SearchEngine] Error getting attachments for item ${item.key}: ${error}`, "warn");
         formatted.attachments = [];
       }
-    } catch (error) {
-      ztoolkit.log(`[SearchEngine] Error getting attachments for item ${item.key}: ${error}`, "warn");
-      formatted.attachments = [];
     }
 
     // 添加标签匹配信息
@@ -1017,6 +1941,15 @@ export async function handleSearchRequest(
         notes: matchDetails.notes || [],
         totalScore: matchDetails.score || 0
       };
+      if (targetMode === "target") {
+        const hitSources = normalizeHitSources(matchDetails.sources || []);
+        const counts = countHitSources(hitSources);
+        formatted.targetKey = item.key;
+        formatted.targetLibraryID = libraryID;
+        formatted.hitSources = hitSources;
+        formatted.sourceCount = hitSources.length;
+        formatted.sourceCounts = counts;
+      }
     }
 
     results.push(formatted);
@@ -1043,6 +1976,20 @@ export async function handleSearchRequest(
   // 添加标签统计信息
   if (Object.keys(matchedTagsStats).length > 0) {
     response.matchedTags = matchedTagsStats;
+  }
+  if (targetMode === "target") {
+    response.mapping = {
+      ...(fulltextMapping || {
+        mode: "target",
+        sourceHits: 0,
+        uniqueSources: 0,
+        duplicateSources: 0,
+        targetsMatched: 0,
+        targetsReturned: 0,
+        bySourceType: { attachment: 0, note: 0, annotation: 0 },
+      }),
+      targetsReturned: total,
+    };
   }
 
   // 添加高级搜索统计信息
@@ -1077,6 +2024,7 @@ export async function handleSearchRequest(
     searchFeatures.push("advancedOperators");
   }
   if (useRelevanceScoring) searchFeatures.push("relevanceScoring");
+  if (targetMode === "target") searchFeatures.push("targetMapping");
 
   response.searchFeatures = searchFeatures;
   response.version = "2.0"; // 标记为增强版搜索引擎
